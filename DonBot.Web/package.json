@@ -2,9 +2,9 @@
   "name": "donbot-web",
   "private": true,
   "type": "module",
-  "packageManager": "npm@11.16.0",
+  "packageManager": "npm@11.21.3",
   "engines": {
-    "node": ">=24.22.1 <25"
+    "node": ">=24.23.0 <25"
   },
   "scripts": {
     "build": "nuxt build",
@@ -15,19 +15,22 @@
   "dependencies": {
     "@primevue/nuxt-module": "^4.5.5",
     "@primevue/themes": "^4.5.4",
-    "chart.js": "^4.5.1",
-    "nuxt": "^4.6.3",
+    "chart.js": "^4.6.2",
+    "nuxt": "^4.7.1",
     "primeicons": "^7.0.0",
     "primevue": "^4.5.5",
     "tus-js-client": "^4.3.1"
   },
   "overrides": {
-    "esbuild": "0.28.1",
-    "glob": "^14.0.2",
-    "minimatch": "^11.0.1"
+    "@mapbox/node-pre-gyp@2.0.3": {
+      "tar": "8.1.2"
+    },
+    "esbuild": "0.28.2",
+    "glob": "^14.0.7",
+    "minimatch": "^11.0.10"
   },
   "allowScripts": {
-    "esbuild@0.28.1": true,
+    "esbuild@0.28.2": true,
     "fsevents@2.3.3": true
   }
 }

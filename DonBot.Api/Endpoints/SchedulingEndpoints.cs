@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using Discord;
+using Discord.Net;
 using DonBot.Api.Services;
 using DonBot.Core.Models.Entities;
 using DonBot.Core.Models.Enums;
@@ -14,6 +15,8 @@ namespace DonBot.Api.Endpoints;
 
 public static class SchedulingEndpoints
 {
+    private const string LoggerCategory = "DonBot.Api.Endpoints.SchedulingEndpoints";
+
     public static void MapSchedulingEndpoints(this WebApplication app)
     {
         var group = app.MapGroup("/api/scheduling").RequireAuthorization();
@@ -255,7 +258,8 @@ public static class SchedulingEndpoints
         ClaimsPrincipal user,
         [FromServices] GuildAccessGuard accessGuard,
         [FromServices] IDbContextFactory<DatabaseContext> dbContextFactory,
-        [FromServices] DiscordRestClientProvider clientProvider)
+        [FromServices] DiscordRestClientProvider clientProvider,
+        [FromServices] ILoggerFactory loggerFactory)
     {
         if (!GuildRouteParser.TryParse(guildId, out var guildRoute))
         {
@@ -304,7 +308,8 @@ public static class SchedulingEndpoints
                 guildRoute.UnsignedValue,
                 existing,
                 prior,
-                newIsSignup);
+                newIsSignup,
+                loggerFactory.CreateLogger(LoggerCategory));
 
             if (syncError is not null)
             {
@@ -325,7 +330,8 @@ public static class SchedulingEndpoints
         ulong guildId,
         ScheduledEvent scheduledEvent,
         ScheduledEventSnapshot prior,
-        bool newIsSignup)
+        bool newIsSignup,
+        ILogger logger)
     {
         var priorChannelId = (ulong)prior.ChannelId;
         var priorMessageId = (ulong)prior.MessageId!.Value;
@@ -336,10 +342,11 @@ public static class SchedulingEndpoints
             scheduledEvent.PostedEventTime = null;
             await ctx.SaveChangesAsync();
 
-            if (!await TryDeletePostedMessageAsync(clientProvider, guildId, priorChannelId, priorMessageId))
+            if (!await TryDeletePostedMessageAsync(clientProvider, guildId, priorChannelId, priorMessageId, logger))
             {
-                await TryRestoreEventAsync(ctx, scheduledEvent, prior);
-                return "Failed to remove the existing signup message. The scheduled event was not updated.";
+                return await TryRestoreEventAsync(ctx, scheduledEvent, prior, logger)
+                    ? "Failed to remove the existing signup message. The scheduled event was not updated."
+                    : "Failed to remove the existing signup message. Reload the schedule to check the saved settings.";
             }
 
             return null;
@@ -348,19 +355,15 @@ public static class SchedulingEndpoints
         var newChannelId = (ulong)scheduledEvent.ChannelId;
         if (newChannelId == priorChannelId)
         {
-            scheduledEvent.MessageId = prior.MessageId;
-            await ctx.SaveChangesAsync();
-
-            if (!await TryUpdatePostedMessageAsync(clientProvider, guildId, priorChannelId, priorMessageId, scheduledEvent))
-            {
-                await TryRestoreEventAsync(ctx, scheduledEvent, prior);
-                return "Failed to update the existing signup message. The scheduled event was not updated.";
-            }
-
-            return null;
+            return await SaveAndUpdateExistingSignupAsync(
+                ctx,
+                scheduledEvent,
+                prior,
+                () => UpdatePostedMessageIfPresentAsync(clientProvider, guildId, priorChannelId, priorMessageId, scheduledEvent),
+                logger);
         }
 
-        var newMessageId = await TryPostSignupMessageAsync(clientProvider, guildId, newChannelId, scheduledEvent);
+        var newMessageId = await TryPostSignupMessageAsync(clientProvider, guildId, newChannelId, scheduledEvent, logger);
         if (newMessageId is null)
         {
             return "Failed to post the signup message in the new channel. The scheduled event was not updated.";
@@ -374,18 +377,19 @@ public static class SchedulingEndpoints
         }
         catch
         {
-            await TryDeletePostedMessageAsync(clientProvider, guildId, newChannelId, newMessageId.Value);
+            await TryDeletePostedMessageAsync(clientProvider, guildId, newChannelId, newMessageId.Value, logger);
             throw;
         }
 
-        if (!await TryDeletePostedMessageAsync(clientProvider, guildId, priorChannelId, priorMessageId))
+        if (!await TryDeletePostedMessageAsync(clientProvider, guildId, priorChannelId, priorMessageId, logger))
         {
-            if (await TryRestoreEventAsync(ctx, scheduledEvent, prior))
+            if (await TryRestoreEventAsync(ctx, scheduledEvent, prior, logger))
             {
-                await TryDeletePostedMessageAsync(clientProvider, guildId, newChannelId, newMessageId.Value);
+                await TryDeletePostedMessageAsync(clientProvider, guildId, newChannelId, newMessageId.Value, logger);
+                return "Failed to remove the previous signup message. The scheduled event was not updated.";
             }
 
-            return "Failed to remove the previous signup message. The scheduled event was not updated.";
+            return "Failed to remove the previous signup message. Reload the schedule to check the saved settings.";
         }
 
         return null;
@@ -394,7 +398,8 @@ public static class SchedulingEndpoints
     private static async Task<bool> TryRestoreEventAsync(
         DatabaseContext ctx,
         ScheduledEvent scheduledEvent,
-        ScheduledEventSnapshot prior)
+        ScheduledEventSnapshot prior,
+        ILogger logger)
     {
         try
         {
@@ -402,72 +407,110 @@ public static class SchedulingEndpoints
             await ctx.SaveChangesAsync();
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            logger.LogError(ex, "Failed to restore scheduled event {ScheduledEventId} after Discord sync failed.",
+                scheduledEvent.ScheduledEventId);
             return false;
         }
     }
 
-    private static async Task<bool> TryUpdatePostedMessageAsync(
+    internal static async Task<string?> SaveAndUpdateExistingSignupAsync(
+        DatabaseContext ctx,
+        ScheduledEvent scheduledEvent,
+        ScheduledEventSnapshot prior,
+        Func<Task<bool>> updateMessageIfPresent,
+        ILogger logger)
+    {
+        await ctx.SaveChangesAsync();
+
+        try
+        {
+            if (await updateMessageIfPresent())
+            {
+                return null;
+            }
+        }
+        catch (HttpException ex) when (ex.DiscordCode == DiscordErrorCode.UnknownMessage)
+        {
+            // Discord can report a deletion during either the fetch or the edit.
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex,
+                "Failed to update signup message {MessageId} in channel {ChannelId} for scheduled event {ScheduledEventId} in guild {GuildId}.",
+                prior.MessageId, prior.ChannelId, prior.ScheduledEventId, prior.GuildId);
+            return await TryRestoreEventAsync(ctx, scheduledEvent, prior, logger)
+                ? "Failed to update the existing signup message. The scheduled event was not updated."
+                : "Failed to update the existing signup message. Reload the schedule to check the saved settings.";
+        }
+
+        // The scheduler may have posted a new occurrence while Discord was responding.
+        var updated = await ctx.ScheduledEvent
+            .Where(e => e.ScheduledEventId == prior.ScheduledEventId
+                && e.ChannelId == prior.ChannelId && e.MessageId == prior.MessageId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(e => e.MessageId, (long?)null)
+                .SetProperty(e => e.PostedEventTime, (DateTime?)null));
+        if (updated > 0)
+        {
+            logger.LogInformation(
+                "Cleared missing signup message {MessageId} in channel {ChannelId} from scheduled event {ScheduledEventId}.",
+                prior.MessageId, prior.ChannelId, prior.ScheduledEventId);
+        }
+        return null;
+    }
+
+    private static async Task<bool> UpdatePostedMessageIfPresentAsync(
         DiscordRestClientProvider clientProvider,
         ulong guildId,
         ulong channelId,
         ulong messageId,
         ScheduledEvent scheduledEvent)
     {
-        try
-        {
-            var client = await clientProvider.GetClientAsync();
-            var botGuild = await client.GetGuildAsync(guildId);
-            if (botGuild is null)
-            {
-                return false;
-            }
-            var channel = await botGuild.GetTextChannelAsync(channelId);
-            if (channel is null)
-            {
-                return false;
-            }
-            var message = await channel.GetMessageAsync(messageId);
-            if (message is not Discord.Rest.RestUserMessage userMessage)
-            {
-                return false;
-            }
-
-            var existingEmbed = userMessage.Embeds.FirstOrDefault();
-            await userMessage.ModifyAsync(p =>
-            {
-                p.Content = SignupMessageBuilder.BuildContent(scheduledEvent);
-                p.Embed = SignupMessageBuilder.BuildEmbed(scheduledEvent, existingEmbed);
-                p.Components = SignupMessageBuilder.BuildComponents(scheduledEvent);
-            });
-            return true;
-        }
-        catch
+        var channel = await GetSignupChannelAsync(clientProvider, guildId, channelId);
+        var message = await channel.GetMessageAsync(messageId);
+        if (message is null)
         {
             return false;
         }
+        if (message is not Discord.Rest.RestUserMessage userMessage)
+        {
+            throw new InvalidOperationException("The saved signup message cannot be edited.");
+        }
+
+        var existingEmbed = userMessage.Embeds.FirstOrDefault();
+        await userMessage.ModifyAsync(p =>
+        {
+            p.Content = SignupMessageBuilder.BuildContent(scheduledEvent);
+            p.Embed = SignupMessageBuilder.BuildEmbed(scheduledEvent, existingEmbed);
+            p.Components = SignupMessageBuilder.BuildComponents(scheduledEvent);
+        });
+        return true;
+    }
+
+    private static async Task<Discord.Rest.RestTextChannel> GetSignupChannelAsync(
+        DiscordRestClientProvider clientProvider,
+        ulong guildId,
+        ulong channelId)
+    {
+        var client = await clientProvider.GetClientAsync();
+        var botGuild = await client.GetGuildAsync(guildId)
+            ?? throw new InvalidOperationException("The signup server is unavailable to the bot.");
+        return await botGuild.GetTextChannelAsync(channelId)
+            ?? throw new InvalidOperationException("The signup channel is unavailable to the bot.");
     }
 
     private static async Task<ulong?> TryPostSignupMessageAsync(
         DiscordRestClientProvider clientProvider,
         ulong guildId,
         ulong channelId,
-        ScheduledEvent scheduledEvent)
+        ScheduledEvent scheduledEvent,
+        ILogger logger)
     {
         try
         {
-            var client = await clientProvider.GetClientAsync();
-            var botGuild = await client.GetGuildAsync(guildId);
-            if (botGuild is null)
-            {
-                return null;
-            }
-            var channel = await botGuild.GetTextChannelAsync(channelId);
-            if (channel is null)
-            {
-                return null;
-            }
+            var channel = await GetSignupChannelAsync(clientProvider, guildId, channelId);
 
             var message = await channel.SendMessageAsync(
                 text: SignupMessageBuilder.BuildContent(scheduledEvent),
@@ -476,8 +519,10 @@ public static class SchedulingEndpoints
 
             return message.Id;
         }
-        catch
+        catch (Exception ex)
         {
+            logger.LogWarning(ex, "Failed to post a signup in channel {ChannelId} for scheduled event {ScheduledEventId} in guild {GuildId}.",
+                channelId, scheduledEvent.ScheduledEventId, guildId);
             return null;
         }
     }
@@ -486,21 +531,12 @@ public static class SchedulingEndpoints
         DiscordRestClientProvider clientProvider,
         ulong guildId,
         ulong channelId,
-        ulong messageId)
+        ulong messageId,
+        ILogger logger)
     {
         try
         {
-            var client = await clientProvider.GetClientAsync();
-            var botGuild = await client.GetGuildAsync(guildId);
-            if (botGuild is null)
-            {
-                return false;
-            }
-            var channel = await botGuild.GetTextChannelAsync(channelId);
-            if (channel is null)
-            {
-                return false;
-            }
+            var channel = await GetSignupChannelAsync(clientProvider, guildId, channelId);
             var message = await channel.GetMessageAsync(messageId);
             if (message is null)
             {
@@ -510,8 +546,14 @@ public static class SchedulingEndpoints
             await message.DeleteAsync();
             return true;
         }
-        catch
+        catch (HttpException ex) when (ex.DiscordCode == DiscordErrorCode.UnknownMessage)
         {
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to delete signup message {MessageId} in channel {ChannelId} in guild {GuildId}.",
+                messageId, channelId, guildId);
             return false;
         }
     }
@@ -550,13 +592,15 @@ public static class SchedulingEndpoints
 
         if (shouldDeletePostedSignup)
         {
+            var logger = loggerFactory.CreateLogger(LoggerCategory);
             if (!await TryDeletePostedMessageAsync(
                 clientProvider,
                 guildRoute.UnsignedValue,
                 (ulong)prior.ChannelId,
-                (ulong)prior.MessageId!.Value))
+                (ulong)prior.MessageId!.Value,
+                logger))
             {
-                await TryReinsertEventAsync(ctx, existing, loggerFactory.CreateLogger("DonBot.Api.Endpoints.SchedulingEndpoints"));
+                await TryReinsertEventAsync(ctx, existing, logger);
                 return Results.Problem(
                     "Failed to remove the existing signup message. The scheduled event was not deleted.",
                     statusCode: StatusCodes.Status502BadGateway);

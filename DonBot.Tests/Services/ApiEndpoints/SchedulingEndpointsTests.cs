@@ -1,13 +1,106 @@
+using System.Net;
+using Discord;
+using Discord.Net;
 using DonBot.Api.Endpoints;
 using DonBot.Core.Models.Entities;
 using DonBot.Core.Models.Enums;
 using DonBot.Core.Models.Scheduling;
+using DonBot.Core.Services.Scheduling;
+using DonBot.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DonBot.Tests.Services.ApiEndpoints;
 
 public class SchedulingEndpointsTests
 {
     private static readonly HashSet<ulong> Channels = [100UL, 200UL];
+
+    [Theory]
+    [InlineData(false, null, null, true, false)]
+    [InlineData(false, HttpStatusCode.NotFound, DiscordErrorCode.UnknownMessage, true, false)]
+    [InlineData(false, HttpStatusCode.Forbidden, DiscordErrorCode.MissingPermissions, false, true)]
+    [InlineData(true, null, null, true, true)]
+    public async Task SaveAndUpdateExistingSignup_PersistsExpectedScheduleAndMessageReference(
+        bool messageUpdated,
+        HttpStatusCode? discordStatus,
+        DiscordErrorCode? discordError,
+        bool savesEdit,
+        bool keepsMessageReference)
+    {
+        using var db = new SqliteTestDb();
+        await using var ctx = db.NewContext();
+        var scheduledEvent = new ScheduledEvent
+        {
+            GuildId = 1,
+            EventType = (short)ScheduledEventTypeEnum.RaidSignup,
+            ChannelId = 100,
+            MessageId = 200,
+            PostedEventTime = new DateTime(2030, 1, 5, 9, 0, 0, DateTimeKind.Utc),
+            UtcEventTime = new DateTime(2030, 1, 12, 9, 0, 0, DateTimeKind.Utc),
+            RepeatIntervalDays = 7
+        };
+        ctx.ScheduledEvent.Add(scheduledEvent);
+        await ctx.SaveChangesAsync();
+        var prior = ScheduledEventSnapshot.Capture(scheduledEvent);
+        scheduledEvent.RepeatIntervalDays = 14;
+        scheduledEvent.UtcEventTime = prior.UtcEventTime.AddDays(7);
+
+        var error = await SchedulingEndpoints.SaveAndUpdateExistingSignupAsync(
+            ctx,
+            scheduledEvent,
+            prior,
+            () => discordStatus.HasValue
+                ? Task.FromException<bool>(new HttpException(discordStatus.Value, null!, discordError, "Discord rejected the request."))
+                : Task.FromResult(messageUpdated),
+            NullLogger.Instance);
+
+        Assert.Equal(savesEdit, error is null);
+        var saved = await ctx.ScheduledEvent.AsNoTracking().SingleAsync();
+        Assert.Equal(savesEdit ? 14 : 7, saved.RepeatIntervalDays);
+        Assert.Equal(savesEdit ? prior.UtcEventTime.AddDays(7) : prior.UtcEventTime, saved.UtcEventTime);
+        Assert.Equal(keepsMessageReference ? prior.MessageId : null, saved.MessageId);
+        Assert.Equal(keepsMessageReference ? prior.PostedEventTime : null, saved.PostedEventTime);
+    }
+
+    [Fact]
+    public async Task SaveAndUpdateExistingSignup_OldMessageMissing_KeepsNewlyPostedMessage()
+    {
+        using var db = new SqliteTestDb();
+        await using var ctx = db.NewContext();
+        var occurrenceTime = new DateTime(2030, 1, 12, 9, 0, 0, DateTimeKind.Utc);
+        var scheduledEvent = new ScheduledEvent
+        {
+            GuildId = 1,
+            EventType = (short)ScheduledEventTypeEnum.RaidSignup,
+            ChannelId = 100,
+            MessageId = 200,
+            PostedEventTime = occurrenceTime.AddDays(-7),
+            UtcEventTime = occurrenceTime
+        };
+        ctx.ScheduledEvent.Add(scheduledEvent);
+        await ctx.SaveChangesAsync();
+        var prior = ScheduledEventSnapshot.Capture(scheduledEvent);
+
+        var error = await SchedulingEndpoints.SaveAndUpdateExistingSignupAsync(
+            ctx,
+            scheduledEvent,
+            prior,
+            async () =>
+            {
+                await using var schedulerContext = db.NewContext();
+                await schedulerContext.ScheduledEvent.ExecuteUpdateAsync(setters => setters
+                    .SetProperty(e => e.MessageId, 300L)
+                    .SetProperty(e => e.PostedEventTime, occurrenceTime));
+                return false;
+            },
+            NullLogger.Instance);
+
+        Assert.Null(error);
+        var saved = await ctx.ScheduledEvent.AsNoTracking().SingleAsync();
+        Assert.Equal(300L, saved.MessageId);
+        Assert.Equal(occurrenceTime, saved.PostedEventTime);
+    }
 
     private static SchedulingEndpoints.EventWriteDto ValidBody(
         short eventType = (short)ScheduledEventTypeEnum.RaidSignup,

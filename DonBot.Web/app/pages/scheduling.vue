@@ -755,7 +755,8 @@ const save = async () => {
     }
     dialogVisible.value = false
   } catch (err: any) {
-    toast.add({ severity: 'error', summary: 'Save failed', detail: err?.data ?? 'Could not save event.', life: 5000 })
+    const detail = typeof err?.data === 'string' ? err.data : err?.data?.detail
+    toast.add({ severity: 'error', summary: 'Save failed', detail: detail ?? 'Could not save event.', life: 5000 })
   } finally {
     saving.value = false
   }

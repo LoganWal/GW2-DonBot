@@ -13,7 +13,10 @@ public sealed record ScheduledEventWriteRequest(
     short RepeatIntervalDays,
     string? Message,
     IReadOnlyList<ScheduledEventResponseOption>? ResponseOptions = null,
-    short NotificationMinutesBeforeStart = ScheduledEventRules.DefaultNotificationMinutesBeforeStart);
+    short NotificationMinutesBeforeStart = ScheduledEventRules.DefaultNotificationMinutesBeforeStart)
+{
+    public DateTime? UtcPostTime { get; init; }
+}
 
 public sealed record ScheduledEventTypeMetadata(
     short EventType,
@@ -111,6 +114,11 @@ public static class ScheduledEventRules
         if (request.UtcEventTime <= comparisonNow)
         {
             return "Event time must be in the future.";
+        }
+
+        if (request.UtcPostTime is { } postTime && (postTime <= comparisonNow || postTime > request.UtcEventTime))
+        {
+            return "Post time must be in the future and on or before the event time.";
         }
 
         if (request.RepeatIntervalDays < MinRepeatIntervalDays || request.RepeatIntervalDays > MaxRepeatIntervalDays)

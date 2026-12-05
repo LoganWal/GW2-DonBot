@@ -25,15 +25,23 @@ public static class ScheduledEventPlanner
     public static void ApplyForUpdate(ScheduledEvent scheduledEvent, ScheduledEventWriteRequest request)
     {
         var intervalChange = request.RepeatIntervalDays - scheduledEvent.RepeatIntervalDays;
+        var existingTiming = request.UtcEventTime == scheduledEvent.UtcEventTime
+            && request.Day == scheduledEvent.Day
+            && request.Hour == scheduledEvent.Hour;
+        if (request.UtcPostTime is null && existingTiming)
+        {
+            request = request with { UtcPostTime = scheduledEvent.UtcPostTime };
+        }
+
         if (intervalChange != 0
             && scheduledEvent.PostedEventTime.HasValue
-            && request.UtcEventTime == scheduledEvent.UtcEventTime
-            && request.Day == scheduledEvent.Day
-            && request.Hour == scheduledEvent.Hour)
+            && existingTiming
+            && (request.UtcPostTime is null || request.UtcPostTime == ScheduledEventRecurrence.GetPostTime(scheduledEvent)))
         {
             request = request with
             {
                 UtcEventTime = request.UtcEventTime.AddDays(intervalChange),
+                UtcPostTime = request.UtcPostTime?.AddDays(intervalChange),
                 Day = (short)((request.Day + intervalChange % 7 + 7) % 7)
             };
         }
@@ -73,8 +81,11 @@ public static class ScheduledEventPlanner
     {
         scheduledEvent.EventType = request.EventType;
         scheduledEvent.ChannelId = request.ChannelId;
-        scheduledEvent.Day = request.Day;
-        scheduledEvent.Hour = request.Hour;
+        scheduledEvent.Day = request.UtcPostTime is { } postTime ? (short)postTime.DayOfWeek : request.Day;
+        scheduledEvent.Hour = (short)(request.UtcPostTime?.Hour ?? request.Hour);
+        scheduledEvent.UtcPostTime = request.UtcPostTime is { } utcPostTime
+            ? DateTime.SpecifyKind(utcPostTime, DateTimeKind.Utc)
+            : null;
         scheduledEvent.RepeatIntervalDays = request.RepeatIntervalDays;
         scheduledEvent.NotificationMinutesBeforeStart = request.NotificationMinutesBeforeStart;
         scheduledEvent.Message = (request.Message ?? string.Empty).Trim();

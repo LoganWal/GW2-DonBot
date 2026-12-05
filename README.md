@@ -95,6 +95,8 @@ Pages include:
 - Scheduling
 - Server Admin
 
+Choose when DonBot should post and when the event happens. Both dates advance by the repeat interval.
+
 Log upload supports:
 
 - URL uploads from `dps.report` and `wvw.report`.

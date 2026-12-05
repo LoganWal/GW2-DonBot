@@ -9,6 +9,61 @@ public sealed class ScheduledEventCoreTests
 {
     private static readonly DateTime Now = new(2026, 3, 20, 10, 0, 0, DateTimeKind.Utc);
 
+    [Theory]
+    [InlineData(14, 7, 0)]
+    [InlineData(3, 2, 15)]
+    public void Signup_UsesExplicitPostDateAndAdvancesBothDates(short intervalDays, int leadDays, int postMinute)
+    {
+        var eventTime = new DateTime(2026, 12, 12, 12, 0, 0, DateTimeKind.Utc);
+        var postTime = eventTime.AddDays(-leadDays).AddHours(-5).AddMinutes(postMinute);
+        var request = ValidRequest(utcEventTime: eventTime) with
+        {
+            Day = (short)DayOfWeek.Saturday,
+            Hour = 7,
+            RepeatIntervalDays = intervalDays
+        };
+        var scheduledEvent = ScheduledEventPlanner.BuildEvent(999, request);
+        var snapshot = ScheduledEventSnapshot.Capture(scheduledEvent);
+
+        ScheduledEventPlanner.ApplyForUpdate(scheduledEvent, request with { UtcPostTime = postTime });
+
+        Assert.False(snapshot.Matches(scheduledEvent));
+        Assert.Equal(postTime, ScheduledEventRecurrence.GetNextEventTime(scheduledEvent, postTime.AddMinutes(-1)));
+        Assert.True(ScheduledEventRecurrence.IsScheduledForFireTime(scheduledEvent, postTime));
+        Assert.Equal(eventTime, scheduledEvent.UtcEventTime);
+
+        ScheduledEventRecurrence.AdvanceAfterFire(scheduledEvent, scheduledEvent);
+
+        Assert.False(ScheduledEventRecurrence.IsScheduledForFireTime(scheduledEvent, postTime.AddDays(7)));
+        Assert.Equal(postTime.AddDays(intervalDays), ScheduledEventRecurrence.GetNextEventTime(scheduledEvent, postTime));
+        Assert.Equal(eventTime.AddDays(intervalDays), scheduledEvent.UtcEventTime);
+    }
+
+    [Fact]
+    public void ApplyForUpdate_IntervalEditMovesAnUnchangedExplicitPostDate()
+    {
+        var nextEventTime = Now.AddDays(7).AddHours(5);
+        var nextPostTime = nextEventTime.AddHours(-5);
+        var request = ValidRequest(utcEventTime: nextEventTime) with { Hour = 10, UtcPostTime = nextPostTime };
+        var scheduledEvent = ScheduledEventPlanner.BuildEvent(999, request);
+        scheduledEvent.PostedEventTime = nextEventTime.AddDays(-7);
+
+        ScheduledEventPlanner.ApplyForUpdate(scheduledEvent, request with { RepeatIntervalDays = 3 });
+
+        Assert.Equal(nextPostTime.AddDays(-4), scheduledEvent.UtcPostTime);
+        Assert.Equal(nextEventTime.AddDays(-4), scheduledEvent.UtcEventTime);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2)]
+    public void ValidateWriteRequest_RejectsPostBeforeNowOrAfterEvent(int postDaysFromNow)
+    {
+        var request = ValidRequest() with { UtcPostTime = Now.AddDays(postDaysFromNow) };
+
+        Assert.Contains("Post time", ScheduledEventRules.ValidateWriteRequest(request, Now));
+    }
+
     private static ScheduledEventWriteRequest ValidRequest(
         short eventType = (short)ScheduledEventTypeEnum.RaidSignup,
         long channelId = 12345,

@@ -47,18 +47,28 @@ public static class ScheduledEventRecurrence
         return true;
     }
 
-    private static DateTime GetPostTime(ScheduledEvent scheduledEvent)
+    internal static DateTime GetPostTime(ScheduledEvent scheduledEvent)
     {
+        if (scheduledEvent.UtcPostTime is { } explicitPostTime)
+        {
+            return explicitPostTime;
+        }
+
         var eventTime = scheduledEvent.UtcEventTime;
         var daysSincePostDay = ((int)eventTime.DayOfWeek - scheduledEvent.Day + 7) % 7;
         var postTime = eventTime.Date.AddDays(-daysSincePostDay).AddHours(scheduledEvent.Hour);
-        // The latest matching slot before the event anchors the entire cadence.
-        return postTime > eventTime ? postTime.AddDays(-7) : postTime;
+        if (postTime > eventTime)
+        {
+            postTime = postTime.AddDays(-7);
+        }
+
+        return postTime;
     }
 
     public static void AdvanceAfterFire(ScheduledEvent scheduledEvent, ScheduledEvent firedOccurrence)
     {
         scheduledEvent.UtcEventTime = firedOccurrence.UtcEventTime;
+        scheduledEvent.UtcPostTime = firedOccurrence.UtcPostTime;
         scheduledEvent.Day = firedOccurrence.Day;
         AdvanceByInterval(scheduledEvent, scheduledEvent.RepeatIntervalDays);
     }
@@ -66,6 +76,7 @@ public static class ScheduledEventRecurrence
     private static void AdvanceByInterval(ScheduledEvent scheduledEvent, short repeatIntervalDays)
     {
         scheduledEvent.UtcEventTime = scheduledEvent.UtcEventTime.AddDays(repeatIntervalDays);
+        scheduledEvent.UtcPostTime = scheduledEvent.UtcPostTime?.AddDays(repeatIntervalDays);
         scheduledEvent.Day = (short)((scheduledEvent.Day + repeatIntervalDays) % 7);
     }
 }

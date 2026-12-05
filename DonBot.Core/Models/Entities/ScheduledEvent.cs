@@ -29,6 +29,8 @@ public class ScheduledEvent
 
     public DateTime UtcEventTime { get; set; }
 
+    public DateTime? UtcPostTime { get; set; }
+
     public short EventType { get; set; }
 
     public short RepeatIntervalDays { get; set; } = 7;

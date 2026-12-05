@@ -17,7 +17,7 @@ namespace DonBot.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.11")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -846,6 +846,9 @@ namespace DonBot.Migrations
                         .HasColumnType("character varying(4000)");
 
                     b.Property<DateTime>("UtcEventTime")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("UtcPostTime")
                         .HasColumnType("timestamp with time zone");
 
                     b.HasKey("ScheduledEventId");

@@ -43,7 +43,7 @@
             <div v-if="!events.length" class="empty-hint">No scheduled events yet.</div>
             <DataTable
               v-else
-              :value="eventsForTable"
+              :value="events"
               data-key="scheduledEventId"
               responsive-layout="scroll"
               sort-field="utcEventTime"
@@ -56,9 +56,9 @@
               <Column header="Channel" sort-field="channelId" :sortable="true">
                 <template #body="{ data }"># {{ channelName(data.channelId) }}</template>
               </Column>
-              <Column header="Posts at" sort-field="postSortKey" :sortable="true">
+              <Column header="Next post" sort-field="nextPostTime" :sortable="true">
                 <template #body="{ data }">
-                  {{ formatPostTime(data.day, data.hour) }}
+                  {{ data.nextPostTime ? formatNext(data.nextPostTime) : '-' }}
                   <div class="muted-sub">Every {{ data.repeatIntervalDays }}d</div>
                 </template>
               </Column>
@@ -126,26 +126,20 @@
           />
         </div>
         <div class="field">
-          <label>
-            Post message at
-            <i class="pi pi-info-circle field-info" v-tooltip.top="'DonBot posts at this local weekday and hour on or before the event. Later posts follow the repeat interval.'" />
-          </label>
-          <div class="field-row-2">
-            <Select
-              v-model="form.postDay"
-              :options="dayOptions"
-              option-label="label"
-              option-value="value"
-              placeholder="Day"
-            />
-            <Select
-              v-model="form.postHour"
-              :options="hourOptions"
-              option-label="label"
-              option-value="value"
-              placeholder="Hour"
-            />
-          </div>
+          <label for="ev-post">Post message at</label>
+          <DatePicker
+            id="ev-post"
+            v-model="form.localPostDate"
+            show-time
+            hour-format="24"
+            :min-date="minPickerDate"
+            show-icon
+            fluid
+            date-format="yy-mm-dd"
+          />
+          <small v-if="form.localPostDate && form.localFireDate && form.localPostDate > form.localFireDate">
+            Post time must be on or before the event time.
+          </small>
         </div>
         <div class="field">
           <label for="ev-when">
@@ -352,14 +346,14 @@ type ScheduledEvent = {
   message: string
   responseOptions: ResponseOption[]
   utcEventTime: string
+  nextPostTime: string | null
   notificationMinutesBeforeStart: number
 }
 
 type FormState = {
   eventType: number
   channelId: string | null
-  postDay: number   // local day of week (0=Sun)
-  postHour: number  // local hour 0-23
+  localPostDate: Date | null
   localFireDate: Date | null
   repeatIntervalDays: number
   message: string
@@ -461,40 +455,6 @@ const isValidResponseEmoji = (emoji: string) => {
 
 const minPickerDate = new Date()
 
-const dayOptions = [
-  { value: 0, label: 'Sunday' },
-  { value: 1, label: 'Monday' },
-  { value: 2, label: 'Tuesday' },
-  { value: 3, label: 'Wednesday' },
-  { value: 4, label: 'Thursday' },
-  { value: 5, label: 'Friday' },
-  { value: 6, label: 'Saturday' },
-]
-
-const hourOptions = Array.from({ length: 24 }, (_, h) => ({
-  value: h,
-  label: new Date(2024, 0, 1, h, 0).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }),
-}))
-
-// Convert stored UTC weekday and hour to local editing values.
-const utcDayHourToLocal = (utcDay: number, utcHour: number): { day: number; hour: number } => {
-  const now = new Date()
-  const candidate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), utcHour, 0, 0))
-  while (candidate.getUTCDay() !== utcDay) {
-    candidate.setUTCDate(candidate.getUTCDate() + 1)
-  }
-  return { day: candidate.getDay(), hour: candidate.getHours() }
-}
-
-const localDayHourToUtc = (localDay: number, localHour: number): { day: number; hour: number } => {
-  const now = new Date()
-  const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), localHour, 0, 0)
-  while (candidate.getDay() !== localDay) {
-    candidate.setDate(candidate.getDate() + 1)
-  }
-  return { day: candidate.getUTCDay(), hour: candidate.getUTCHours() }
-}
-
 const { selectedGuildId, ensureSelection } = useGuildSelection()
 
 const { data: guilds, pending: guildsPending } = await useAsyncData(
@@ -520,12 +480,6 @@ const responseRoleSummary = (option: ResponseOption) => {
   const roleNames = option.allowedRoleIds.map(id => context.value?.roles.find(role => role.id === id)?.name ?? id)
   return `Limited to: ${roleNames.join(', ')}`
 }
-
-// Sort "Posts at" by local weekday and hour.
-const eventsForTable = computed(() => events.value.map(e => {
-  const local = utcDayHourToLocal(e.day, e.hour)
-  return { ...e, postSortKey: local.day * 1440 + local.hour * 60 }
-}))
 
 const loadContext = async (guildId: string) => {
   contextPending.value = true
@@ -564,16 +518,15 @@ const saving = ref(false)
 const startCreate = () => {
   editingId.value = null
   const def = new Date()
-  def.setHours(19, 0, 0, 0)
+  def.setHours(18, 0, 0, 0)
   while (def.getDay() !== 1 || def.getTime() <= Date.now()) {
     def.setDate(def.getDate() + 1)
   }
   form.value = {
     eventType: 0,
     channelId: null,
-    postDay: 1,
-    postHour: 18,
-    localFireDate: def,
+    localPostDate: def,
+    localFireDate: new Date(def.getTime() + 60 * 60 * 1000),
     repeatIntervalDays: 7,
     message: '',
     responseOptions: defaultResponseOptions(),
@@ -585,12 +538,10 @@ const startCreate = () => {
 
 const startEdit = (e: ScheduledEvent) => {
   editingId.value = e.scheduledEventId
-  const post = utcDayHourToLocal(e.day, e.hour)
   form.value = {
     eventType: e.eventType,
     channelId: e.channelId,
-    postDay: post.day,
-    postHour: post.hour,
+    localPostDate: e.nextPostTime ? new Date(e.nextPostTime) : null,
     localFireDate: new Date(e.utcEventTime),
     repeatIntervalDays: e.repeatIntervalDays,
     message: e.message ?? '',
@@ -617,8 +568,10 @@ const canSave = computed(() => {
       && !hasDuplicateResponseOptions(normalizedResponseOptions))
 
   return !!form.value.channelId
+    && !!form.value.localPostDate
     && !!form.value.localFireDate
-    && form.value.localFireDate.getTime() > Date.now()
+    && form.value.localPostDate.getTime() > Date.now()
+    && form.value.localPostDate <= form.value.localFireDate
     && form.value.repeatIntervalDays >= minRepeatIntervalDays.value
     && form.value.repeatIntervalDays <= maxRepeatIntervalDays.value
     && form.value.notificationMinutesBeforeStart >= minNotificationMinutesBeforeStart.value
@@ -642,12 +595,6 @@ const formatNext = (iso: string) => {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
   return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
-}
-
-const formatPostTime = (utcDay: number, utcHour: number) => {
-  const { day, hour } = utcDayHourToLocal(utcDay, utcHour)
-  const sample = new Date(2024, 0, 1, hour, 0)
-  return `${dayOptions.find(o => o.value === day)?.label ?? day} ${sample.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`
 }
 
 const messageTextareaRef = ref<any>(null)
@@ -716,14 +663,15 @@ const onInsertRoleMention = () => {
 }
 
 const save = async () => {
-  if (!selectedGuildId.value || !form.value || !form.value.channelId || !form.value.localFireDate) return
+  if (!selectedGuildId.value || !form.value || !form.value.channelId || !form.value.localFireDate || !form.value.localPostDate) return
   saving.value = true
-  const { day: utcDay, hour: utcHour } = localDayHourToUtc(form.value.postDay, form.value.postHour)
+  const postDate = form.value.localPostDate
   const body = {
     eventType: form.value.eventType,
     channelId: form.value.channelId,
-    day: utcDay,
-    hour: utcHour,
+    day: postDate.getUTCDay(),
+    hour: postDate.getUTCHours(),
+    utcPostTime: postDate.toISOString(),
     utcEventTime: form.value.localFireDate.toISOString(),
     repeatIntervalDays: form.value.repeatIntervalDays,
     message: form.value.message?.trim() || null,
@@ -843,12 +791,6 @@ const onDelete = async (e: ScheduledEvent) => {
   color: var(--p-primary-color);
   opacity: 0.75;
   cursor: help;
-}
-
-.field-row-2 {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.5rem;
 }
 
 .response-field {

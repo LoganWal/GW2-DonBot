@@ -19,6 +19,8 @@ public sealed record ScheduledEventSnapshot(
     string Message,
     string ResponseOptionsJson)
 {
+    public DateTime? UtcPostTime { get; init; }
+
     public static ScheduledEventSnapshot Capture(ScheduledEvent scheduledEvent) =>
         new(
             scheduledEvent.ScheduledEventId,
@@ -34,7 +36,10 @@ public sealed record ScheduledEventSnapshot(
             scheduledEvent.RepeatIntervalDays,
             scheduledEvent.NotificationMinutesBeforeStart,
             scheduledEvent.Message,
-            scheduledEvent.ResponseOptionsJson);
+            scheduledEvent.ResponseOptionsJson)
+        {
+            UtcPostTime = scheduledEvent.UtcPostTime
+        };
 
     public bool IsPostedSignup =>
         ScheduledEventResponseOptions.IsSignupEvent(EventType) && MessageId.HasValue;
@@ -49,6 +54,7 @@ public sealed record ScheduledEventSnapshot(
         && LastNotificationEventTime == scheduledEvent.LastNotificationEventTime
         && Day == scheduledEvent.Day
         && Hour == scheduledEvent.Hour
+        && UtcPostTime == scheduledEvent.UtcPostTime
         && UtcEventTime == scheduledEvent.UtcEventTime
         && RepeatIntervalDays == scheduledEvent.RepeatIntervalDays
         && NotificationMinutesBeforeStart == scheduledEvent.NotificationMinutesBeforeStart
@@ -65,6 +71,7 @@ public sealed record ScheduledEventSnapshot(
         scheduledEvent.LastNotificationEventTime = LastNotificationEventTime;
         scheduledEvent.Day = Day;
         scheduledEvent.Hour = Hour;
+        scheduledEvent.UtcPostTime = UtcPostTime;
         scheduledEvent.UtcEventTime = UtcEventTime;
         scheduledEvent.RepeatIntervalDays = RepeatIntervalDays;
         scheduledEvent.NotificationMinutesBeforeStart = NotificationMinutesBeforeStart;

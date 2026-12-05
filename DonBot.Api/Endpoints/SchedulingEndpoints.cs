@@ -38,7 +38,10 @@ public static class SchedulingEndpoints
         string Message,
         IReadOnlyList<ScheduledEventResponseOption> ResponseOptions,
         DateTime UtcEventTime,
-        short NotificationMinutesBeforeStart);
+        short NotificationMinutesBeforeStart)
+    {
+        public DateTime? NextPostTime { get; init; }
+    }
 
     public record EventWriteDto(
         short EventType,
@@ -49,7 +52,10 @@ public static class SchedulingEndpoints
         short RepeatIntervalDays,
         string? Message,
         IReadOnlyList<ScheduledEventResponseOption>? ResponseOptions = null,
-        short NotificationMinutesBeforeStart = DefaultNotificationMinutesBeforeStart);
+        short NotificationMinutesBeforeStart = DefaultNotificationMinutesBeforeStart)
+    {
+        public DateTime? UtcPostTime { get; init; }
+    }
 
     internal const int MaxMessageLength = ScheduledEventRules.MaxMessageLength;
     internal const short DefaultNotificationMinutesBeforeStart = ScheduledEventRules.DefaultNotificationMinutesBeforeStart;
@@ -716,7 +722,10 @@ public static class SchedulingEndpoints
             body.RepeatIntervalDays,
             body.Message,
             body.ResponseOptions,
-            body.NotificationMinutesBeforeStart);
+            body.NotificationMinutesBeforeStart)
+        {
+            UtcPostTime = body.UtcPostTime
+        };
 
     private static bool TryParseResponseEmoji(string emoji, HashSet<ulong>? validCustomEmojiIds)
     {
@@ -756,7 +765,12 @@ public static class SchedulingEndpoints
             e.Message,
             responseOptions,
             e.UtcEventTime,
-            e.NotificationMinutesBeforeStart);
+            e.NotificationMinutesBeforeStart)
+        {
+            NextPostTime = e.RepeatIntervalDays > 0
+                ? ScheduledEventRecurrence.GetNextEventTime(e, DateTime.UtcNow)
+                : null
+        };
     }
 
     internal static HashSet<ulong> ParseRoleIds(string? csv) => GuildAccessGuard.ParseRoleIds(csv);

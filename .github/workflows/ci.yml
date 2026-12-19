@@ -14,6 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6.1.0
 
+      - name: Check Watchtower container selection
+        run: |
+          docker compose -p donbot-test config --no-env-resolution --format json |
+            jq -e -f DonBot.Tests/Deployment/Watchtower.jq
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v5.4.0
         with:
@@ -29,6 +34,20 @@ jobs:
 
       - name: Test
         run: dotnet test --no-build --configuration Release --verbosity normal
+
+  test-api-image:
+    if: github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - name: Build final API image
+        run: docker build --file DonBot.Api/Dockerfile --target final --tag donbot-api:test .
+      - name: Check Elite Insights in a fresh container
+        run: bash DonBot.Tests/Deployment/EliteInsights.sh donbot-api:test
 
   build-image:
     needs: build-and-test
@@ -84,6 +103,13 @@ jobs:
           outputs: type=image,name=ghcr.io/${{ env.REPO }}${{ matrix.image.suffix }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.platform.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.platform.name }}
+
+      - name: Check Elite Insights before publishing the API manifest
+        if: matrix.image.name == 'api'
+        run: |
+          image="ghcr.io/${{ env.REPO }}-api@${{ steps.build.outputs.digest }}"
+          docker pull "$image"
+          bash DonBot.Tests/Deployment/EliteInsights.sh "$image"
 
       - name: Export digest
         run: |

@@ -115,9 +115,9 @@ Log upload supports:
 - PostgreSQL
 - Node.js and npm for local frontend development
 - Docker and Docker Compose for container deployment
-- Elite Insights CLI for `.zevtc` file uploads
+- Elite Insights CLI targeting .NET 10 for `.zevtc` file uploads
 
-Elite Insights currently requires a .NET runtime compatible with its release. If you use file uploads, install the runtime required by the Elite Insights version you deploy.
+If you use file uploads, upgrade Elite Insights **before updating the API container**. The image includes only .NET 10. Extract the full `GW2EICLI.zip` from [Elite Insights v3.34.0.0](https://github.com/baaron4/GW2-Elite-Insights-Parser/releases/tag/v3.34.0.0) into a directory accessible inside the container and set `EliteInsights__DllPath` to the container path of `GuildWars2EliteInsights-CLI.dll`.
 
 ### Configuration
 
@@ -162,7 +162,7 @@ Optional:
 ### Docker
 
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
 
 The compose stack runs:
@@ -170,7 +170,7 @@ The compose stack runs:
 - Discord bot
 - API
 - Web frontend
-- Watchtower for image updates
+- [Watchtower](https://github.com/nicholas-fedor/watchtower) for image updates
 
 Published images:
 
@@ -178,7 +178,9 @@ Published images:
 - `ghcr.io/loganwal/gw2-donbot-api:latest`
 - `ghcr.io/loganwal/gw2-donbot-web:latest`
 
-Set `GHCR_USER` and `GHCR_TOKEN` if Watchtower needs credentials to pull packages.
+Watchtower checks the bot, API and frontend every five minutes. It only updates opted-in containers in this Compose project. If your old Watchtower also updated other stacks, arrange updates for them separately.
+
+Set `GHCR_USER` and `GHCR_TOKEN` if Watchtower needs credentials to pull packages. Watchtower requires access to the host Docker socket.
 
 ## Local Development
 

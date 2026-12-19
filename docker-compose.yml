@@ -1,6 +1,11 @@
+x-update-labels: &update-labels
+  com.centurylinklabs.watchtower.enable: "true"
+  com.centurylinklabs.watchtower.scope: "${COMPOSE_PROJECT_NAME}"
+
 services:
   donbot:
     image: ghcr.io/loganwal/gw2-donbot:latest
+    labels: *update-labels
     restart: unless-stopped
     env_file: .env
     volumes:
@@ -8,6 +13,7 @@ services:
 
   donbot-api:
     image: ghcr.io/loganwal/gw2-donbot-api:latest
+    labels: *update-labels
     restart: unless-stopped
     env_file: .env
     ports:
@@ -20,6 +26,7 @@ services:
 
   donbot-web:
     image: ghcr.io/loganwal/gw2-donbot-web:latest
+    labels: *update-labels
     restart: unless-stopped
     ports:
       - "3000:80"
@@ -27,12 +34,13 @@ services:
       - donbot-api
 
   watchtower:
-    image: containrrr/watchtower
+    image: nickfedor/watchtower:1.25.1
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - WATCHTOWER_POLL_INTERVAL=300
-      - REPO_USER=${GHCR_USER}
-      - REPO_PASS=${GHCR_TOKEN}
-      - DOCKER_API_VERSION=1.44
+      - WATCHTOWER_LABEL_ENABLE=true
+      - WATCHTOWER_SCOPE=${COMPOSE_PROJECT_NAME}
+      - REPO_USER=${GHCR_USER:-}
+      - REPO_PASS=${GHCR_TOKEN:-}

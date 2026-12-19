@@ -14,6 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6.1.0
 
+      - name: Check Watchtower container selection
+        run: |
+          docker compose -p donbot-test config --no-env-resolution --format json |
+            jq -e -f DonBot.Tests/Deployment/Watchtower.jq
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v5.4.0
         with:

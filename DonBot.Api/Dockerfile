@@ -11,9 +11,7 @@ COPY . .
 RUN dotnet publish DonBot.Api/DonBot.Api.csproj -c Release -o /app/publish --no-restore /p:ErrorOnDuplicatePublishOutputFiles=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS final
-RUN apt-get update && apt-get install -y --no-install-recommends curl libgssapi-krb5-2 && \
-    curl -fsSL https://dot.net/v1/dotnet-install.sh | bash /dev/stdin --version 8.0.34 --runtime dotnet --install-dir /usr/share/dotnet && \
-    apt-get remove -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libgssapi-krb5-2 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /app/publish .
 ENTRYPOINT ["dotnet", "DonBot.Api.dll"]

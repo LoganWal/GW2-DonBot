@@ -64,7 +64,7 @@
 
     <section>
       <h2>9. Contact</h2>
-      <p>For privacy-related requests or questions: <a href="mailto:Logan.Security@proton.me">Logan.Security@proton.me</a></p>
+      <p>For privacy-related requests or questions: <a href="mailto:walmslo@pm.me">walmslo@pm.me</a></p>
     </section>
   </div>
 </template>

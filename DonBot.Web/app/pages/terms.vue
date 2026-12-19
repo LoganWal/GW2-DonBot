@@ -50,7 +50,7 @@
 
     <section>
       <h2>9. Contact</h2>
-      <p>For questions about these terms, contact: <a href="mailto:Logan.Security@proton.me">Logan.Security@proton.me</a></p>
+      <p>For questions about these terms, contact: <a href="mailto:walmslo@pm.me">walmslo@pm.me</a></p>
     </section>
   </div>
 </template>

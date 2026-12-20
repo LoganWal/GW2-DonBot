@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
@@ -210,6 +211,8 @@ public sealed class LogUploadPipelineService : BackgroundService
         {
             await UpdateStatus(ctx, upload, "parsing", ct);
             _progress.Publish(uploadId, "parsing", "Running Elite Insights parser...");
+            var maxExpandedBytes = _configuration.GetValue<long>("Upload:MaxExpandedLogBytes", 268_435_456);
+            await ValidateLogArchiveAsync(evtcPath, maxExpandedBytes, ct);
 
             Directory.CreateDirectory(jobOutputDir);
             var tempConfigPath = Path.Combine(jobOutputDir, "ei.conf");
@@ -227,44 +230,23 @@ public sealed class LogUploadPipelineService : BackgroundService
             }
             await File.WriteAllTextAsync(tempConfigPath, configContent, ct);
 
-            var isExe = eiDllPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
-            var psi = new ProcessStartInfo
-            {
-                FileName = isExe ? eiDllPath : "dotnet",
-                Arguments = isExe
-                    ? $"-c \"{tempConfigPath}\" \"{evtcPath}\""
-                    : $"\"{eiDllPath}\" -c \"{tempConfigPath}\" \"{evtcPath}\"",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-
-            string eiStdout;
-            using (var proc = Process.Start(psi)!)
-            {
-                eiStdout = await proc.StandardOutput.ReadToEndAsync(ct);
-                var eiStderr = await proc.StandardError.ReadToEndAsync(ct);
-                await proc.WaitForExitAsync(ct);
-                if (proc.ExitCode != 0)
-                {
-                    _logger.LogWarning("EI CLI exited {code} for upload {id}: {err}", proc.ExitCode, uploadId, eiStderr);
-                }
-            }
+            var eiStdout = await RunParserAsync(eiDllPath, tempConfigPath, evtcPath, uploadId, ct);
 
             await UpdateStatus(ctx, upload, "uploading", ct);
             _progress.Publish(uploadId, "uploading", "Getting dps.report link...");
 
             var eiResult = ParseEiStdout(eiStdout);
-            var dpsReportUrl = eiResult?.DpsReportLink
-                ?? ExtractDpsReportUrl(eiStdout)
+            var candidateUrl = ReportUrlHelper.IsReportUrl(eiResult?.DpsReportLink)
+                ? eiResult!.DpsReportLink
+                : ExtractDpsReportUrl(eiStdout)
                 ?? ExtractDpsReportUrlFromLogFiles(jobOutputDir)
                 ?? await FallbackUploadToDpsReportAsync(evtcPath, upload.FileName, dpsReportToken, ct);
 
-            if (dpsReportUrl == null)
+            if (!ReportUrlHelper.TryParseReportUrl(candidateUrl, out var parsedReport))
             {
                 throw new InvalidOperationException("Could not get a dps.report URL from EI output or direct upload.");
             }
+            var dpsReportUrl = parsedReport.CanonicalUrl;
 
             _progress.Publish(uploadId, "uploading", "Got dps.report link.", dpsReportUrl);
             if (upload.SubmitToWingman)
@@ -303,6 +285,98 @@ public sealed class LogUploadPipelineService : BackgroundService
             if (cleanupSafe)
             {
                 Cleanup(evtcPath, jobOutputDir);
+            }
+        }
+    }
+
+    internal static async Task ValidateLogArchiveAsync(string path, long maxBytes, CancellationToken ct)
+    {
+        using var archive = ZipFile.OpenRead(path);
+        if (archive.Entries.Count != 1 || archive.Entries[0].Length > maxBytes)
+        {
+            throw new InvalidDataException("The archive must contain one combat log within the allowed size.");
+        }
+
+        await using var log = archive.Entries[0].Open();
+        var buffer = new byte[64 * 1024];
+        var header = "EVTC"u8.ToArray();
+        await log.ReadExactlyAsync(buffer.AsMemory(0, header.Length), ct);
+        if (!buffer.AsSpan(0, header.Length).SequenceEqual(header))
+        {
+            throw new InvalidDataException("The archive does not contain an EVTC combat log.");
+        }
+
+        // Count the expanded bytes because the ZIP directory size is supplied by the uploader.
+        long expandedBytes = header.Length;
+        while (true)
+        {
+            var bytesRead = await log.ReadAsync(buffer.AsMemory(), ct);
+            expandedBytes += bytesRead;
+            if (expandedBytes > maxBytes)
+            {
+                throw new InvalidDataException("The expanded combat log exceeds the allowed size.");
+            }
+            if (bytesRead == 0)
+            {
+                break;
+            }
+        }
+    }
+
+    internal static ProcessStartInfo CreateParserStartInfo(string cliPath, string configPath, string logPath)
+    {
+        var isExe = cliPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = isExe ? cliPath : "dotnet",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        if (!isExe)
+        {
+            startInfo.ArgumentList.Add(cliPath);
+        }
+        startInfo.ArgumentList.Add("-c");
+        startInfo.ArgumentList.Add(configPath);
+        startInfo.ArgumentList.Add(logPath);
+        return startInfo;
+    }
+
+    private async Task<string> RunParserAsync(
+        string cliPath, string configPath, string logPath, long uploadId, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(_configuration.GetValue("Upload:ParserTimeoutMinutes", 15)));
+        using var process = Process.Start(CreateParserStartInfo(cliPath, configPath, logPath))
+            ?? throw new InvalidOperationException("Could not start the Elite Insights parser.");
+
+        try
+        {
+            // Drain both pipes together so the parser can finish writing to either one.
+            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var stderr = process.StandardError.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
+            await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(timeout.Token));
+            if (process.ExitCode != 0)
+            {
+                _logger.LogWarning("EI CLI exited {code} for upload {id}", process.ExitCode, uploadId);
+            }
+            return await stdout;
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException) when (process.HasExited)
+                {
+                    // The parser exited while cancellation was being handled.
+                }
+                await process.WaitForExitAsync(CancellationToken.None);
             }
         }
     }

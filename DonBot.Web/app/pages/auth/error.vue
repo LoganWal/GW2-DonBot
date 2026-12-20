@@ -16,5 +16,7 @@
 
 <script setup lang="ts">
 const route = useRoute()
-const reason = computed(() => route.query.reason ?? 'Something went wrong during login.')
+const reason = computed(() => route.query.reason === 'invalid_state'
+  ? 'Your Discord sign-in could not be verified. Please start again.'
+  : route.query.reason ?? 'Something went wrong during login.')
 </script>

@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using DonBot.Api.Services;
 using DonBot.Core.Models.Entities;
 using DonBot.Core.Models.Enums;
 using DonBot.Core.Services;
@@ -10,64 +11,42 @@ public static class LeaderboardEndpoints
 {
     public static void MapLeaderboardEndpoints(this WebApplication app)
     {
-        var group = app.MapGroup("/api/guilds").RequireAuthorization();
+        var group = app.MapGroup("/api/guilds").RequireAuthorization()
+            .AddEndpointFilter(FightLogAccess.PreventResponseCachingAsync);
         group.MapGet("/mine", GetMyGuilds);
         group.MapGet("/{guildId:long}/leaderboard", GetLeaderboard);
     }
 
     private static async Task<IResult> GetMyGuilds(
         ClaimsPrincipal user,
-        IDbContextFactory<DatabaseContext> dbContextFactory)
+        IUserGuildsService guilds,
+        IDbContextFactory<DatabaseContext> dbContextFactory,
+        CancellationToken ct)
     {
-        var discordIdStr = user.FindFirst("discord_id")?.Value;
-        if (!long.TryParse(discordIdStr, out var discordId))
-        {
-            return Results.Unauthorized();
-        }
-
-        await using var context = await dbContextFactory.CreateDbContextAsync();
-
-        var gw2Names = await context.GuildWarsAccount
-            .Where(a => a.DiscordId == discordId && !string.IsNullOrEmpty(a.GuildWarsAccountName))
-            .Select(a => a.GuildWarsAccountName)
-            .ToListAsync();
-
-        if (gw2Names.Count == 0)
-        {
-            return Results.Ok(Array.Empty<long>());
-        }
-
-        var userFightLogIds = await context.PlayerFightLog
-            .Where(pfl => gw2Names.Contains(pfl.GuildWarsAccountName))
-            .Select(pfl => pfl.FightLogId)
-            .Distinct()
-            .ToListAsync();
-
-        var candidateGuildIds = await context.FightLog
-            .Where(fl => userFightLogIds.Contains(fl.FightLogId))
-            .Select(fl => fl.GuildId)
-            .Distinct()
-            .ToListAsync();
-
-        var guildData = await context.Guild
-            .Where(g => candidateGuildIds.Contains(g.GuildId))
-            .Select(g => new { guildId = g.GuildId.ToString(), g.GuildName })
-            .ToListAsync();
-
-        return Results.Ok(guildData);
+        await using var context = await dbContextFactory.CreateDbContextAsync(ct);
+        return Results.Ok(await FightLogAccess.ListMemberGuildsAsync(context, user, guilds, ct));
     }
 
     private static async Task<IResult> GetLeaderboard(
         long guildId,
+        ClaimsPrincipal user,
+        IUserGuildsService guilds,
         IDbContextFactory<DatabaseContext> dbContextFactory,
+        CancellationToken ct,
         int days = 7)
     {
-        await using var context = await dbContextFactory.CreateDbContextAsync();
+        var memberGuildIds = await FightLogAccess.GetMemberGuildIdsAsync(user, guilds, ct);
+        if (guildId != -1 && !memberGuildIds.Contains(guildId))
+        {
+            return Results.Forbid();
+        }
+
+        await using var context = await dbContextFactory.CreateDbContextAsync(ct);
 
         var since = DateTime.UtcNow.AddDays(-days);
 
         var query = context.PlayerFightLog
-            .Join(context.FightLog,
+            .Join(context.FightLog.WhereGuildIsVisible(memberGuildIds),
                 pfl => pfl.FightLogId,
                 fl => fl.FightLogId,
                 (pfl, fl) => new { pfl, fl })

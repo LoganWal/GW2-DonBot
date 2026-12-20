@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Security.Claims;
 using DonBot.Core.Models.Entities;
 using DonBot.Models.Apis.GuildWars2Api;
@@ -20,7 +21,8 @@ public static class AccountEndpoints
         VerifyRequest request,
         ClaimsPrincipal user,
         IDbContextFactory<DatabaseContext> dbContextFactory,
-        IHttpClientFactory httpClientFactory)
+        IHttpClientFactory httpClientFactory,
+        CancellationToken ct)
     {
         var discordIdStr = user.FindFirst("discord_id")?.Value;
         if (!long.TryParse(discordIdStr, out var discordId))
@@ -33,8 +35,15 @@ public static class AccountEndpoints
             return Results.BadRequest("API key is required.");
         }
 
-        var client = httpClientFactory.CreateClient();
-        var response = await client.GetAsync($"https://api.guildwars2.com/v2/account/?access_token={request.ApiKey}");
+        if (!AuthenticationHeaderValue.TryParse($"Bearer {request.ApiKey.Trim()}", out var authorization))
+        {
+            return Results.BadRequest("Invalid GW2 API key.");
+        }
+
+        using var client = httpClientFactory.CreateClient("gw2-api");
+        using var accountRequest = new HttpRequestMessage(HttpMethod.Get, "https://api.guildwars2.com/v2/account");
+        accountRequest.Headers.Authorization = authorization;
+        using var response = await client.SendAsync(accountRequest, ct);
 
         if (!response.IsSuccessStatusCode)
         {

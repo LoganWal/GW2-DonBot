@@ -1,14 +1,17 @@
 using System.Net;
 using System.Text.Json;
 using DonBot.Api.Endpoints;
+using DonBot.Api.Services;
 using DonBot.Core.Models.Entities;
 using DonBot.Tests.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace DonBot.Tests.Services.ApiEndpoints;
 
 public class LeaderboardEndpointsIntegrationTests
 {
-    private static MinimalApiHost NewHost() => new(app => app.MapLeaderboardEndpoints());
+    private static MinimalApiHost NewHost() => new(app => app.MapLeaderboardEndpoints(), services =>
+        services.AddSingleton<IUserGuildsService>(new TestUserGuilds(100)));
 
     [Fact]
     public async Task GetMyGuilds_NoAuth_Returns401()
@@ -19,7 +22,7 @@ public class LeaderboardEndpointsIntegrationTests
     }
 
     [Fact]
-    public async Task GetMyGuilds_NoLinkedAccount_ReturnsEmpty()
+    public async Task GetMyGuilds_NoDonBotGuilds_ReturnsEmpty()
     {
         using var host = NewHost();
         host.AuthenticateAs(123L);
@@ -28,30 +31,14 @@ public class LeaderboardEndpointsIntegrationTests
     }
 
     [Fact]
-    public async Task GetMyGuilds_ReturnsOnlyGuildsWherePlayerHasFought()
+    public async Task GetMyGuilds_ReturnsMembershipsWithoutRequiringALinkedAccountOrPriorFight()
     {
         using var host = NewHost();
         await using (var db = await host.DbFactory.CreateDbContextAsync())
         {
-            db.GuildWarsAccount.Add(new GuildWarsAccount
-            {
-                GuildWarsAccountId = Guid.NewGuid(),
-                DiscordId = 123L,
-                GuildWarsAccountName = "Player.1234"
-            });
             db.Guild.AddRange(
                 new Guild { GuildId = 100, GuildName = "MyGuild" },
                 new Guild { GuildId = 200, GuildName = "OtherGuild" });
-            db.FightLog.AddRange(
-                new FightLog { FightLogId = 1, GuildId = 100, FightStart = DateTime.UtcNow, Url = "u1" },
-                new FightLog { FightLogId = 2, GuildId = 200, FightStart = DateTime.UtcNow, Url = "u2" });
-            db.PlayerFightLog.Add(new PlayerFightLog
-            {
-                PlayerFightLogId = 1,
-                FightLogId = 1,
-                GuildWarsAccountName = "Player.1234",
-                CharacterName = "C"
-            });
             await db.SaveChangesAsync();
         }
         host.AuthenticateAs(123L);
@@ -101,17 +88,19 @@ public class LeaderboardEndpointsIntegrationTests
     }
 
     [Fact]
-    public async Task GetLeaderboard_GuildIdMinus1_AggregatesAcrossAllGuilds()
+    public async Task GetLeaderboard_GuildIdMinus1_ExcludesOtherGuilds()
     {
         using var host = NewHost();
         await using (var db = await host.DbFactory.CreateDbContextAsync())
         {
             db.FightLog.AddRange(
                 new FightLog { FightLogId = 1, GuildId = 100, FightType = 0, FightStart = DateTime.UtcNow.AddDays(-1), FightDurationInMs = 60_000, Url = "u1" },
-                new FightLog { FightLogId = 2, GuildId = 200, FightType = 0, FightStart = DateTime.UtcNow.AddDays(-2), FightDurationInMs = 60_000, Url = "u2" });
+                new FightLog { FightLogId = 2, GuildId = 200, FightType = 0, FightStart = DateTime.UtcNow.AddDays(-2), FightDurationInMs = 60_000, Url = "u2" },
+                new FightLog { FightLogId = 3, GuildId = -1, FightType = 0, FightStart = DateTime.UtcNow.AddDays(-1), FightDurationInMs = 60_000, Url = "u3" });
             db.PlayerFightLog.AddRange(
                 new PlayerFightLog { PlayerFightLogId = 1, FightLogId = 1, GuildWarsAccountName = "A", CharacterName = "C", Damage = 1000 },
-                new PlayerFightLog { PlayerFightLogId = 2, FightLogId = 2, GuildWarsAccountName = "B", CharacterName = "C", Damage = 2000 });
+                new PlayerFightLog { PlayerFightLogId = 2, FightLogId = 2, GuildWarsAccountName = "B", CharacterName = "C", Damage = 2000 },
+                new PlayerFightLog { PlayerFightLogId = 3, FightLogId = 3, GuildWarsAccountName = "C", CharacterName = "C", Damage = 3000 });
             await db.SaveChangesAsync();
         }
         host.AuthenticateAs(123L);
@@ -119,7 +108,10 @@ public class LeaderboardEndpointsIntegrationTests
         var body = await host.Client.GetStringAsync("/api/guilds/-1/leaderboard");
         var doc = JsonDocument.Parse(body);
 
-        Assert.Equal(2, doc.RootElement.GetProperty("wvw").GetArrayLength());
+        var accounts = doc.RootElement.GetProperty("wvw").EnumerateArray()
+            .Select(row => row.GetProperty("accountName").GetString()).ToArray();
+        Assert.Equal(new[] { "A", "C" }, accounts.OrderBy(name => name));
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Client.GetAsync("/api/guilds/200/leaderboard")).StatusCode);
     }
 
     [Fact]

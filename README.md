@@ -107,6 +107,10 @@ Log upload supports:
 - Live progress while logs are stored, parsed, uploaded, and saved.
 - Optional Wingman submission for PvE logs.
 
+Select a guild in Fight Logs to browse its full history. Guild logs and leaderboard results require Discord membership. The Global leaderboard combines logs without a guild and logs from your guilds.
+
+Browser file uploads use resumable 50 MiB requests. When using Cloudflare or another reverse proxy, allow that much per request on `/api/upload/tus`. The API applies separate limits to the complete upload and to the decompressed combat log.
+
 ## Self-Hosting
 
 ### Requirements
@@ -157,6 +161,8 @@ Optional:
 | `Upload:StoragePath` | Uploaded log storage directory |
 | `Upload:MaxRequestBytes` | Max upload size |
 | `Upload:MaxConcurrentProcessing` | Parallel upload processing limit |
+| `Upload:MaxExpandedLogBytes` | Max size of a combat log after decompressing the upload (default 256 MiB) |
+| `Upload:ParserTimeoutMinutes` | Max time Elite Insights can spend parsing one upload (default 15 minutes) |
 | `DpsReport:UserToken` | Optional dps.report upload token |
 
 ### Docker
@@ -164,6 +170,8 @@ Optional:
 ```bash
 docker compose up -d
 ```
+
+The example Compose file binds the web app and API to localhost. Use an HTTPS reverse proxy on the Docker host for remote access. If your proxy runs elsewhere, set `DONBOT_BIND_ADDRESS` to an interface reachable by the proxy and restrict access to ports 3000 and 5001 at the firewall.
 
 The compose stack runs:
 

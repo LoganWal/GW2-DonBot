@@ -4,6 +4,13 @@ node_modules
 dist
 .git
 .gitignore
+**/.env
+**/.env.*
+**/*.pfx
+**/*.p12
+**/*.pem
+**/*.key
+**/.npmrc
 .vscode
 .idea
 .DS_Store

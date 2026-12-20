@@ -17,7 +17,6 @@ ApiServiceRegister.ConfigureServices(builder.Services, builder.Configuration);
 
 var maxUploadBytes = builder.Configuration.GetValue<long>("Upload:MaxRequestBytes", 1_073_741_824);
 builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = maxUploadBytes);
-builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = maxUploadBytes);
 
 var app = builder.Build();
 

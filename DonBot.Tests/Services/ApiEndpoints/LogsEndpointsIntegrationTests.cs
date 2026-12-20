@@ -2,16 +2,19 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using DonBot.Api.Endpoints;
+using DonBot.Api.Services;
 using DonBot.Core.Models.Entities;
 using DonBot.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace DonBot.Tests.Services.ApiEndpoints;
 
 public class LogsEndpointsIntegrationTests
 {
     private static MinimalApiHost NewHost(HttpMessageHandler? wingmanHandler = null) =>
-        new(app => app.MapLogsEndpoints(), httpHandler: wingmanHandler);
+        new(app => app.MapLogsEndpoints(), services =>
+            services.AddSingleton<IUserGuildsService>(new TestUserGuilds(42)), wingmanHandler);
 
     [Fact]
     public async Task GetLogs_NoAuth_Returns401()
@@ -487,6 +490,78 @@ public class LogsEndpointsIntegrationTests
         Assert.Equal(5, doc.RootElement.GetProperty("log").GetProperty("fightLogId").GetInt64());
         Assert.Equal(1, doc.RootElement.GetProperty("players").GetArrayLength());
         Assert.Equal(1, doc.RootElement.GetProperty("mechanics").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task GuildLogAccess_UsesMembershipForBrowsingDetailsAndAggregation()
+    {
+        using var host = NewHost();
+        await using (var db = await host.DbFactory.CreateDbContextAsync())
+        {
+            db.GuildWarsAccount.Add(new GuildWarsAccount
+            {
+                GuildWarsAccountId = Guid.NewGuid(), DiscordId = 123, GuildWarsAccountName = "ExMember.1234"
+            });
+            db.FightLog.AddRange(
+                new FightLog { FightLogId = 1, GuildId = 42, FightStart = DateTime.UtcNow, Url = "u1" },
+                new FightLog { FightLogId = 2, GuildId = 43, FightStart = DateTime.UtcNow, Url = "u2" });
+            db.PlayerFightLog.AddRange(
+                new PlayerFightLog { FightLogId = 1, GuildWarsAccountName = "Member.1234", CharacterName = "Member" },
+                new PlayerFightLog { FightLogId = 2, GuildWarsAccountName = "ExMember.1234", CharacterName = "ExMember" });
+            await db.SaveChangesAsync();
+        }
+        host.AuthenticateAs(123L);
+
+        var guilds = JsonDocument.Parse(await host.Client.GetStringAsync("/api/logs/guilds")).RootElement;
+        Assert.Equal("42", Assert.Single(guilds.EnumerateArray()).GetProperty("guildId").GetString());
+        var history = JsonDocument.Parse(await host.Client.GetStringAsync("/api/logs/")).RootElement;
+        Assert.Equal(0, history.GetProperty("total").GetInt32());
+        var logs = JsonDocument.Parse(await host.Client.GetStringAsync("/api/logs/?guildIds=42,43")).RootElement;
+        Assert.Equal(1, Assert.Single(logs.GetProperty("data").EnumerateArray()).GetProperty("fightLogId").GetInt64());
+        using var details = await host.Client.GetAsync("/api/logs/1");
+        Assert.Equal(HttpStatusCode.OK, details.StatusCode);
+        Assert.True(details.Headers.CacheControl?.NoStore);
+        Assert.Equal(HttpStatusCode.NotFound, (await host.Client.GetAsync("/api/logs/2")).StatusCode);
+
+        var aggregate = await host.Client.PostAsJsonAsync("/api/logs/aggregate", new { LogIds = new[] { 1L, 2L } });
+        aggregate.EnsureSuccessStatusCode();
+        var data = await aggregate.Content.ReadAsStringAsync();
+        Assert.Equal(1, JsonDocument.Parse(data).RootElement.GetProperty("totalLogs").GetInt32());
+        Assert.Contains("Member.1234", data);
+        Assert.DoesNotContain("ExMember.1234", data);
+
+        using var enemyReport = await host.Client.PostAsJsonAsync("/api/logs/know-my-enemy", new { LogIds = new[] { 1L, 2L } });
+        enemyReport.EnsureSuccessStatusCode();
+        var enemyData = JsonDocument.Parse(await enemyReport.Content.ReadAsStringAsync());
+        Assert.Equal(1, enemyData.RootElement.GetProperty("logsProcessed").GetInt32());
+    }
+
+    [Fact]
+    public async Task SubmitToWingman_SkipsLogsFromGuildsTheCallerHasNotJoined()
+    {
+        var calls = 0;
+        using var handler = new ApiStubHandler(_ =>
+        {
+            calls++;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        using var host = NewHost(handler);
+        await using (var db = await host.DbFactory.CreateDbContextAsync())
+        {
+            db.FightLog.Add(new FightLog
+            {
+                FightLogId = 1, GuildId = 43, FightType = 1, FightStart = DateTime.UtcNow, Url = "https://dps.report/abc"
+            });
+            await db.SaveChangesAsync();
+        }
+        host.AuthenticateAs(123L);
+
+        var response = await host.Client.PostAsJsonAsync("/api/logs/wingman", new { LogIds = new[] { 1L } });
+
+        response.EnsureSuccessStatusCode();
+        Assert.Equal(0, calls);
+        var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(0, body.RootElement.GetProperty("submitted").GetInt32());
     }
 
     [Fact]

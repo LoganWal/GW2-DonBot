@@ -1,5 +1,6 @@
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Web;
@@ -10,6 +11,8 @@ namespace DonBot.Api.Endpoints;
 
 public static class AuthEndpoints
 {
+    private const int StateNonceLength = 64;
+
     public static void MapAuthEndpoints(this WebApplication app)
     {
         app.MapGet("/auth/discord", HandleDiscordLogin);
@@ -21,26 +24,43 @@ public static class AuthEndpoints
     private static IResult HandleDiscordLogin(
         string? returnTo,
         ISecretService secretService,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        HttpContext httpContext,
+        IHostEnvironment env)
     {
         var clientId = secretService.FetchDiscordClientId();
         var redirectUri = configuration["Discord:RedirectUri"] ?? "http://localhost:5001/auth/discord/callback";
         var encodedRedirectUri = HttpUtility.UrlEncode(redirectUri);
-        var url = $"https://discord.com/api/oauth2/authorize?client_id={clientId}&redirect_uri={encodedRedirectUri}&response_type=code&scope=identify+guilds";
-        if (IsSafeReturnPath(returnTo))
-        {
-            url += $"&state={HttpUtility.UrlEncode(returnTo)}";
-        }
+        var state = Convert.ToHexString(RandomNumberGenerator.GetBytes(StateNonceLength / 2))
+            + (IsSafeReturnPath(returnTo) ? returnTo : "/dashboard");
+        var cookie = StateCookieOptions(env);
+        cookie.MaxAge = TimeSpan.FromMinutes(10);
+        httpContext.Response.Cookies.Append(StateCookieName(env), state, cookie);
+        httpContext.Response.Headers.CacheControl = "no-store";
+        httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
+        var url = $"https://discord.com/api/oauth2/authorize?client_id={clientId}&redirect_uri={encodedRedirectUri}&response_type=code&scope=identify+guilds&state={HttpUtility.UrlEncode(state)}";
         return Results.Redirect(url);
     }
+
+    private static string StateCookieName(IHostEnvironment env) =>
+        env.IsDevelopment() ? "donbot_oauth_state" : "__Host-donbot_oauth_state";
+
+    private static CookieOptions StateCookieOptions(IHostEnvironment env) => new()
+    {
+        HttpOnly = true,
+        SameSite = SameSiteMode.Lax,
+        Secure = !env.IsDevelopment(),
+        Path = "/"
+    };
 
     private static bool IsSafeReturnPath(string? path)
     {
         // Only accept relative same-origin paths to prevent open-redirect attacks.
-        return !string.IsNullOrEmpty(path)
+        return path is { Length: > 0 and <= 1024 }
             && path.StartsWith('/')
             && !path.StartsWith("//")
-            && !path.StartsWith("/\\");
+            && !path.Contains('\\')
+            && !path.Any(char.IsControl);
     }
 
     private static async Task<IResult> HandleDiscordCallback(
@@ -53,7 +73,20 @@ public static class AuthEndpoints
         IHostEnvironment env)
     {
         var nuxtBaseUrl = configuration["Nuxt:BaseUrl"] ?? "http://localhost:3000";
-        var returnPath = IsSafeReturnPath(state) ? state! : "/dashboard";
+        httpContext.Response.Headers.CacheControl = "no-store";
+        httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
+
+        var cookieName = StateCookieName(env);
+        if (state is null || state.Length <= StateNonceLength ||
+            !httpContext.Request.Cookies.TryGetValue(cookieName, out var expectedState) ||
+            !string.Equals(state, expectedState, StringComparison.Ordinal) ||
+            !IsSafeReturnPath(state[StateNonceLength..]))
+        {
+            return Results.Redirect($"{nuxtBaseUrl}/auth/error?reason=invalid_state");
+        }
+
+        httpContext.Response.Cookies.Delete(cookieName, StateCookieOptions(env));
+        var returnPath = state[StateNonceLength..];
 
         if (string.IsNullOrEmpty(code))
         {
@@ -122,7 +155,7 @@ public static class AuthEndpoints
         {
             HttpOnly = true,
             SameSite = SameSiteMode.Lax,
-            Secure = env.IsProduction(),
+            Secure = !env.IsDevelopment(),
             Domain = configuration["CookieDomain"] is { Length: > 0 } d ? d : null,
             Expires = DateTimeOffset.UtcNow.AddDays(7)
         });
@@ -130,9 +163,9 @@ public static class AuthEndpoints
         return Results.Redirect($"{nuxtBaseUrl}{returnPath}");
     }
 
-    private static IResult HandleLogout(HttpContext httpContext)
+    private static IResult HandleLogout(HttpContext httpContext, IConfiguration configuration)
     {
-        httpContext.Response.Cookies.Delete("donbot_token");
+        DeleteSessionCookie(httpContext, configuration);
         return Results.Ok();
     }
 
@@ -141,11 +174,7 @@ public static class AuthEndpoints
         // Force old JWTs without the Discord guilds scope through login again.
         if (string.IsNullOrEmpty(user.FindFirst("discord_access_token")?.Value))
         {
-            httpContext.Response.Cookies.Delete("donbot_token", new CookieOptions
-            {
-                Domain = configuration["CookieDomain"] is { Length: > 0 } d ? d : null,
-                Path = "/"
-            });
+            DeleteSessionCookie(httpContext, configuration);
             return Results.Unauthorized();
         }
 
@@ -155,5 +184,14 @@ public static class AuthEndpoints
             ?? [];
         var showCookieBanner = bannerIds.Contains(discordId);
         return Results.Ok(new { discordId, username, showCookieBanner });
+    }
+
+    private static void DeleteSessionCookie(HttpContext httpContext, IConfiguration configuration)
+    {
+        httpContext.Response.Cookies.Delete("donbot_token", new CookieOptions { Path = "/" });
+        if (configuration["CookieDomain"] is { Length: > 0 } domain)
+        {
+            httpContext.Response.Cookies.Delete("donbot_token", new CookieOptions { Domain = domain, Path = "/" });
+        }
     }
 }

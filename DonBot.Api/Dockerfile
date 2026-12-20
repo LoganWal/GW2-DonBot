@@ -11,7 +11,10 @@ COPY . .
 RUN dotnet publish DonBot.Api/DonBot.Api.csproj -c Release -o /app/publish --no-restore /p:ErrorOnDuplicatePublishOutputFiles=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS final
-RUN apt-get update && apt-get install -y --no-install-recommends libgssapi-krb5-2 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends libgssapi-krb5-2 \
+    && rm -rf /var/lib/apt/lists/*
 # Elite Insights upgrades its user settings on first launch, before the API can create these paths.
 RUN set -eu; umask 077; mkdir -p "$HOME/.config" "$HOME/.local/share"
 WORKDIR /app

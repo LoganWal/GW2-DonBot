@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using DonBot.Api.Services;
 using DonBot.Core.Models.Entities;
 using DonBot.Core.Models.GuildWars2;
@@ -13,6 +14,53 @@ namespace DonBot.Tests.Services.Api;
 
 public class LogUploadPipelineServiceTests
 {
+    [Fact]
+    public void CreateParserStartInfo_PassesEachPathAsOneArgument()
+    {
+        var startInfo = LogUploadPipelineService.CreateParserStartInfo(
+            "cli folder/parser.dll", "output folder/parser.conf", "upload folder/event log.zevtc");
+
+        Assert.Equal("dotnet", startInfo.FileName);
+        Assert.Equal(new[] { "cli folder/parser.dll", "-c", "output folder/parser.conf", "upload folder/event log.zevtc" },
+            startInfo.ArgumentList);
+    }
+
+    [Theory]
+    [InlineData("EVTC log", 1, 8, true)]
+    [InlineData("EVTC log", 1, 7, false)]
+    [InlineData("EVTC log", 2, 8, false)]
+    [InlineData("ZIP data", 1, 8, false)]
+    public async Task ValidateLogArchiveAsync_RequiresSingleBoundedEvtcStream(
+        string content, int entries, long limit, bool valid)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            using (var archive = new ZipArchive(File.Create(path), ZipArchiveMode.Create))
+            {
+                for (var i = 0; i < entries; i++)
+                {
+                    await using var entry = archive.CreateEntry($"log-{i}.evtc").Open();
+                    await entry.WriteAsync(System.Text.Encoding.ASCII.GetBytes(content));
+                }
+            }
+
+            if (valid)
+            {
+                await LogUploadPipelineService.ValidateLogArchiveAsync(path, limit, CancellationToken.None);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    LogUploadPipelineService.ValidateLogArchiveAsync(path, limit, CancellationToken.None));
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -362,7 +410,11 @@ public class LogUploadPipelineServiceTests
             var sourceDirectory = Path.Combine(storagePath, uploadId.ToString());
             var sourcePath = Path.Combine(sourceDirectory, "fight.zevtc");
             Directory.CreateDirectory(sourceDirectory);
-            await File.WriteAllBytesAsync(sourcePath, [1, 2, 3]);
+            using (var archive = ZipFile.Open(sourcePath, ZipArchiveMode.Create))
+            {
+                await using var log = archive.CreateEntry("fight.evtc").Open();
+                await log.WriteAsync("EVTC test log"u8.ToArray());
+            }
 
             var services = new ServiceCollection();
             services.AddSingleton<IDataModelGenerationService>(new CancelingDataModelGenerationService(cts));

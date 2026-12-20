@@ -10,6 +10,7 @@ using DonBot.Services.GuildWarsServices;
 using DonBot.Services.SecretsServices;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -27,10 +28,10 @@ internal sealed class MinimalApiHost : IDisposable
 
     private readonly SqliteConnection _connection;
     private readonly WebApplication _app;
-    private readonly TestServer _server;
     public HttpClient Client { get; }
 
-    public MinimalApiHost(Action<WebApplication> mapEndpoints, Action<IServiceCollection>? configureServices = null, HttpMessageHandler? httpHandler = null)
+    public MinimalApiHost(Action<WebApplication> mapEndpoints, Action<IServiceCollection>? configureServices = null,
+        HttpMessageHandler? httpHandler = null, bool useKestrel = false)
     {
         var connectionString = new SqliteConnectionStringBuilder
         {
@@ -47,7 +48,14 @@ internal sealed class MinimalApiHost : IDisposable
         {
             Args = ["--hostBuilder:reloadConfigOnChange=false"]
         });
-        builder.WebHost.UseTestServer();
+        if (useKestrel)
+        {
+            builder.WebHost.ConfigureKestrel(options => options.Listen(System.Net.IPAddress.Loopback, 0));
+        }
+        else
+        {
+            builder.WebHost.UseTestServer();
+        }
         builder.Logging.ClearProviders();
 
         builder.Services.AddDbContextFactory<DatabaseContext>(opts => opts.UseSqlite(connectionString));
@@ -107,14 +115,15 @@ internal sealed class MinimalApiHost : IDisposable
 
         app.Start();
         _app = app;
-        _server = app.GetTestServer();
-        Client = _server.CreateClient();
+        Client = useKestrel
+            ? new HttpClient { BaseAddress = new Uri(app.Urls.Single()) }
+            : app.GetTestClient();
     }
 
     public IDbContextFactory<DatabaseContext> DbFactory =>
-        _server.Services.GetRequiredService<IDbContextFactory<DatabaseContext>>();
+        Services.GetRequiredService<IDbContextFactory<DatabaseContext>>();
 
-    public IServiceProvider Services => _server.Services;
+    public IServiceProvider Services => _app.Services;
 
     public void AuthenticateAs(long discordId)
     {

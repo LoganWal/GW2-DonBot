@@ -118,6 +118,34 @@ public class UploadEndpointsTests
     }
 
     [Fact]
+    public async Task SubmitUrls_TooManyUrls_RejectsWholeBatch()
+    {
+        using var host = NewHost();
+        host.AuthenticateAs(123L);
+        var urls = Enumerable.Range(1, 51).Select(i => $"https://dps.report/log-{i}").ToArray();
+
+        var response = await host.Client.PostAsJsonAsync("/api/upload/urls", new { Urls = urls });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        await using var ctx = await host.DbFactory.CreateDbContextAsync();
+        Assert.False(await ctx.LogUpload.AnyAsync());
+    }
+
+    [Fact]
+    public async Task TusOptions_AdvertisesResumableUploadsWithoutConcatenation()
+    {
+        using var host = NewHost();
+        using var options = new HttpRequestMessage(HttpMethod.Options, "/api/upload/tus");
+
+        var response = await host.Client.SendAsync(options);
+
+        Assert.True(response.IsSuccessStatusCode);
+        var extensions = Assert.Single(response.Headers.GetValues("Tus-Extension")).Split(',');
+        Assert.Contains("creation", extensions);
+        Assert.DoesNotContain("concatenation", extensions);
+    }
+
+    [Fact]
     public async Task ResolveTusGuildIdAsync_NoGuildMetadata_ReturnsGlobalGuild()
     {
         var result = await UploadEndpoints.ResolveTusGuildIdAsync(
@@ -243,6 +271,61 @@ public class UploadEndpointsTests
     }
 
     [Fact]
+    public async Task TusUpload_ResumesAcrossBrowserSizedChunksAndStoresTheCompleteFile()
+    {
+        const int chunkBytes = 50 * 1024 * 1024;
+        const long totalBytes = 2L * chunkBytes + 1;
+        var storage = Directory.CreateTempSubdirectory("donbot-tus-");
+        try
+        {
+            using var host = NewHost(uploadStoragePath: storage.FullName, useKestrel: true);
+            host.AuthenticateAs(123L);
+            using var create = new HttpRequestMessage(HttpMethod.Post, "/api/upload/tus");
+            create.Headers.Add("Tus-Resumable", "1.0.0");
+            create.Headers.Add("Upload-Length", totalBytes.ToString());
+            create.Headers.Add("Upload-Metadata", MetadataHeader(("filename", "fight.zevtc")));
+
+            using var created = await host.Client.SendAsync(create);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            var location = Assert.IsType<Uri>(created.Headers.Location, exactMatch: false);
+            var chunk = new byte[chunkBytes];
+            await SendChunk(0, chunkBytes);
+
+            using var head = new HttpRequestMessage(HttpMethod.Head, location);
+            head.Headers.Add("Tus-Resumable", "1.0.0");
+            using var resumed = await host.Client.SendAsync(head);
+            resumed.EnsureSuccessStatusCode();
+            Assert.Equal(chunkBytes.ToString(), Assert.Single(resumed.Headers.GetValues("Upload-Offset")));
+            await SendChunk(chunkBytes, chunkBytes);
+            await SendChunk(2L * chunkBytes, 1);
+
+            await using var db = await host.DbFactory.CreateDbContextAsync();
+            var upload = await db.LogUpload.SingleAsync();
+            Assert.Equal("stored", upload.Status);
+            var stored = new FileInfo(Path.Combine(storage.FullName, upload.LogUploadId.ToString(), upload.FileName));
+            Assert.Equal(totalBytes, stored.Length);
+
+            async Task SendChunk(long offset, int length)
+            {
+                using var patch = new HttpRequestMessage(HttpMethod.Patch, location)
+                {
+                    Content = new ByteArrayContent(chunk, 0, length)
+                };
+                patch.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/offset+octet-stream");
+                patch.Headers.Add("Tus-Resumable", "1.0.0");
+                patch.Headers.Add("Upload-Offset", offset.ToString());
+                using var response = await host.Client.SendAsync(patch);
+                Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+                Assert.Equal((offset + length).ToString(), Assert.Single(response.Headers.GetValues("Upload-Offset")));
+            }
+        }
+        finally
+        {
+            storage.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task IsTusUploadOwnerAsync_MatchingDiscordId_ReturnsTrue()
     {
         using var db = new SqliteTestDb();
@@ -295,15 +378,40 @@ public class UploadEndpointsTests
     }
 
     [Fact]
+    public async Task ListGw2UploadGuilds_AccountNameAloneDoesNotAuthorizeUploads()
+    {
+        using var host = NewHost(ValidGw2AccountHandler(Guid.NewGuid()));
+        await using (var db = await host.DbFactory.CreateDbContextAsync())
+        {
+            db.GuildWarsAccount.Add(new GuildWarsAccount
+            {
+                GuildWarsAccountId = Guid.NewGuid(),
+                DiscordId = 123,
+                GuildWarsAccountName = "Player.1234"
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var response = await host.Client.PostAsJsonAsync("/api/upload/gw2/guilds", new { ApiKey = "valid-key" });
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
     public async Task ListGw2UploadGuilds_ValidLinkedKey_ReturnsDiscordMemberGuilds()
     {
         var accountId = Guid.NewGuid();
-        var handler = new ApiStubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        var handler = new ApiStubHandler(request =>
         {
-            Content = new StringContent(
-                $$"""{"id":"{{accountId}}","name":"Player.1234","world":2202,"guilds":["live-guild"]}""",
-                Encoding.UTF8,
-                "application/json")
+            Assert.Equal("Bearer valid-key", request.Headers.Authorization?.ToString());
+            Assert.Equal(string.Empty, request.RequestUri!.Query);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$"""{"id":"{{accountId}}","name":"Player.1234","world":2202,"guilds":["live-guild"]}""",
+                    Encoding.UTF8,
+                    "application/json")
+            };
         });
         var discordGuilds = new FakeDiscordGuildMembershipService();
         discordGuilds.GuildIds.UnionWith([10, 11]);
@@ -1274,13 +1382,23 @@ public class UploadEndpointsTests
         HttpMessageHandler? gw2Handler = null,
         FakeDiscordGuildMembershipService? discordGuilds = null,
         FakeDiscordUploadDeliveryService? discordDelivery = null,
-        FakeAggregateDiscordDeliveryService? aggregateDelivery = null) =>
+        FakeAggregateDiscordDeliveryService? aggregateDelivery = null,
+        string? uploadStoragePath = null,
+        bool useKestrel = false) =>
         new(
-            app => app.MapUploadEndpoints(),
+            app =>
+            {
+                if (uploadStoragePath is not null)
+                {
+                    app.Configuration["Upload:StoragePath"] = uploadStoragePath;
+                }
+                app.MapUploadEndpoints();
+            },
             services =>
             {
                 services.AddSingleton<ILogUploadProgressService, LogUploadProgressService>();
                 services.AddSingleton<LogUploadPipelineService>();
+                services.AddSingleton<IUserGuildsService, FakeUserGuilds>();
                 services.AddSingleton<IDiscordGuildMembershipService>(discordGuilds ??
                                                                       new FakeDiscordGuildMembershipService());
                 services.AddSingleton<IDiscordUploadDeliveryService>(discordDelivery ??
@@ -1289,7 +1407,8 @@ public class UploadEndpointsTests
                                                                         new FakeAggregateDiscordDeliveryService());
                 services.AddSingleton<IAggregateDeliveryAdmissionService, AggregateDeliveryAdmissionService>();
             },
-            httpHandler: gw2Handler);
+            httpHandler: gw2Handler,
+            useKestrel: useKestrel);
 
     private static Dictionary<string, Metadata> Metadata(params (string Key, string Value)[] values)
     {

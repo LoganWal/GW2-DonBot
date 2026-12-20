@@ -49,7 +49,7 @@
 
     <section>
       <h2>6. Cookies</h2>
-      <p>DonBot uses a single session cookie (<code>donbot_token</code>) to keep you logged in. This cookie is required for the service to function and is deleted when you log out.</p>
+      <p>DonBot uses a session cookie (<code>donbot_token</code>) to keep you logged in and a temporary cookie to verify your Discord sign-in. The session cookie is deleted when you log out.</p>
     </section>
 
     <section>

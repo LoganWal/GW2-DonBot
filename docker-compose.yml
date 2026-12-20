@@ -7,6 +7,8 @@ services:
     image: ghcr.io/loganwal/gw2-donbot:latest
     labels: *update-labels
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     env_file: .env
     volumes:
       - ./logs:/app/Logs
@@ -15,9 +17,11 @@ services:
     image: ghcr.io/loganwal/gw2-donbot-api:latest
     labels: *update-labels
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     env_file: .env
     ports:
-      - "5001:8080"
+      - "${DONBOT_BIND_ADDRESS:-127.0.0.1}:5001:8080"
     environment:
       - ASPNETCORE_URLS=http://+:8080
     volumes:
@@ -28,8 +32,10 @@ services:
     image: ghcr.io/loganwal/gw2-donbot-web:latest
     labels: *update-labels
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "3000:80"
+      - "${DONBOT_BIND_ADDRESS:-127.0.0.1}:3000:80"
     depends_on:
       - donbot-api
 

@@ -16,7 +16,8 @@ public static class LiveRaidEndpoints
 
         group.MapGet("/guilds", ListGuilds);
         group.MapGet("/{guildId:long}", GetLatestRaid);
-        group.MapGet("/{guildId:long}/aggregate", GetAggregate);
+        group.MapGet("/{guildId:long}/aggregate", GetAggregate)
+            .AddEndpointFilter(FightLogAccess.PreventResponseCachingAsync);
         group.MapGet("/{guildId:long}/stream", StreamUpdates);
         group.MapPost("/{guildId:long}/start", StartRaid);
         group.MapPost("/{guildId:long}/stop", StopRaid);
@@ -157,7 +158,8 @@ public static class LiveRaidEndpoints
             }
         }
 
-        return await LogsEndpoints.AggregateLogsCoreAsync(fightLogIds, ctx);
+        return await LogsEndpoints.AggregateLogsCoreAsync(fightLogIds, ctx,
+            ctx.FightLog.Where(log => log.GuildId == guildId));
     }
 
     private static async Task StreamUpdates(

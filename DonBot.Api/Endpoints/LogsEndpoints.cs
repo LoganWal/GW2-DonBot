@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using DonBot.Api.Services;
 using DonBot.Core.Models.Entities;
 using DonBot.Core.Models.Enums;
 using DonBot.Core.Services;
@@ -12,7 +13,8 @@ public static class LogsEndpoints
 {
     public static void MapLogsEndpoints(this WebApplication app)
     {
-        var group = app.MapGroup("/api/logs").RequireAuthorization();
+        var group = app.MapGroup("/api/logs").RequireAuthorization()
+            .AddEndpointFilter(FightLogAccess.PreventResponseCachingAsync);
         group.MapGet("/", GetLogs);
         group.MapGet("/characters", GetMyCharacters);
         group.MapGet("/guilds", GetMyGuilds);
@@ -24,8 +26,11 @@ public static class LogsEndpoints
 
     private static async Task<IResult> SubmitToWingman(
         LogIdsRequest request,
+        ClaimsPrincipal user,
+        IUserGuildsService guilds,
         IDbContextFactory<DatabaseContext> dbContextFactory,
-        IHttpClientFactory httpClientFactory)
+        IHttpClientFactory httpClientFactory,
+        CancellationToken ct)
     {
         List<long> logIds = request.LogIds ?? [];
         if (logIds.Count == 0)
@@ -35,7 +40,8 @@ public static class LogsEndpoints
 
         await using var context = await dbContextFactory.CreateDbContextAsync();
 
-        var logs = await context.FightLog
+        var memberGuildIds = await FightLogAccess.GetMemberGuildIdsAsync(user, guilds, ct);
+        var logs = await context.FightLog.WhereGuildIsVisible(memberGuildIds)
             .Where(fl => logIds.Contains(fl.FightLogId) && fl.FightType != 0 && fl.Url != string.Empty)
             .Select(fl => new { fl.FightLogId, fl.Url })
             .ToListAsync();
@@ -76,8 +82,11 @@ public static class LogsEndpoints
 
     private static async Task<IResult> KnowMyEnemy(
         LogIdsRequest request,
+        ClaimsPrincipal user,
+        IUserGuildsService guilds,
         IDbContextFactory<DatabaseContext> dbContextFactory,
-        IDataModelGenerationService dataModelGenerationService)
+        IDataModelGenerationService dataModelGenerationService,
+        CancellationToken ct)
     {
         List<long> logIds = request.LogIds ?? [];
         if (logIds.Count == 0)
@@ -87,7 +96,8 @@ public static class LogsEndpoints
 
         await using var context = await dbContextFactory.CreateDbContextAsync();
 
-        var logs = await context.FightLog
+        var memberGuildIds = await FightLogAccess.GetMemberGuildIdsAsync(user, guilds, ct);
+        var logs = await context.FightLog.WhereGuildIsVisible(memberGuildIds)
             .Where(fl => logIds.Contains(fl.FightLogId)
                 && fl.FightType == (short)FightTypesEnum.WvW
                 && fl.Url != string.Empty)
@@ -153,7 +163,10 @@ public static class LogsEndpoints
 
     private static async Task<IResult> AggregateLogs(
         LogIdsRequest request,
-        IDbContextFactory<DatabaseContext> dbContextFactory)
+        ClaimsPrincipal user,
+        IUserGuildsService guilds,
+        IDbContextFactory<DatabaseContext> dbContextFactory,
+        CancellationToken ct)
     {
         List<long> logIds = request.LogIds ?? [];
         if (logIds.Count == 0)
@@ -162,12 +175,14 @@ public static class LogsEndpoints
         }
 
         await using var context = await dbContextFactory.CreateDbContextAsync();
-        return await AggregateLogsCoreAsync(logIds, context);
+        var memberGuildIds = await FightLogAccess.GetMemberGuildIdsAsync(user, guilds, ct);
+        return await AggregateLogsCoreAsync(logIds, context, context.FightLog.WhereGuildIsVisible(memberGuildIds));
     }
 
-    internal static async Task<IResult> AggregateLogsCoreAsync(List<long> logIds, DatabaseContext context)
+    internal static async Task<IResult> AggregateLogsCoreAsync(
+        List<long> logIds, DatabaseContext context, IQueryable<FightLog> visibleLogs)
     {
-        var fightLogs = await context.FightLog
+        var fightLogs = await visibleLogs
             .Where(fl => logIds.Contains(fl.FightLogId))
             .ToListAsync();
 
@@ -176,12 +191,13 @@ public static class LogsEndpoints
             return Results.NotFound();
         }
 
+        var visibleLogIds = fightLogs.Select(log => log.FightLogId).ToArray();
         var playerLogs = await context.PlayerFightLog
-            .Where(pfl => logIds.Contains(pfl.FightLogId))
+            .Where(pfl => visibleLogIds.Contains(pfl.FightLogId))
             .ToListAsync();
 
         var pointAwards = await context.PlayerPointAward
-            .Where(a => logIds.Contains(a.FightLogId))
+            .Where(a => visibleLogIds.Contains(a.FightLogId))
             .ToListAsync();
 
         var allPlayerLogIds = playerLogs.Select(p => p.PlayerFightLogId).ToList();
@@ -474,7 +490,9 @@ public static class LogsEndpoints
 
     private static async Task<IResult> GetLogs(
         ClaimsPrincipal user,
+        IUserGuildsService guilds,
         IDbContextFactory<DatabaseContext> dbContextFactory,
+        CancellationToken ct,
         long? guildId = null,
         string? guildIds = null,
         string? fightTypes = null,
@@ -507,8 +525,11 @@ public static class LogsEndpoints
             .Select(a => a.GuildWarsAccountName)
             .ToListAsync();
 
+        var memberGuildIds = await FightLogAccess.GetMemberGuildIdsAsync(user, guilds, ct);
+        var visibleLogs = context.FightLog.WhereGuildIsVisible(memberGuildIds);
         var playerLogQuery = context.PlayerFightLog
-            .Where(pfl => gw2Names.Contains(pfl.GuildWarsAccountName));
+            .Where(pfl => gw2Names.Contains(pfl.GuildWarsAccountName) &&
+                visibleLogs.Any(log => log.FightLogId == pfl.FightLogId));
         var selectedCharacterNames = new List<string>();
 
         if (!string.IsNullOrEmpty(characters))
@@ -568,27 +589,26 @@ public static class LogsEndpoints
                 return ResolvePlaystyle(log, initialTypeById, initialDurationById, userWvwBenchmarks);
             });
 
-        var query = requiresFullPlayerHistory
-            ? context.FightLog.Where(fl => participatedLogIds.Contains(fl.FightLogId))
-            : context.FightLog.Where(fl => playerLogQuery.Any(p => p.FightLogId == fl.FightLogId));
-
+        var selectedGuildIds = (guildIds ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(value => long.TryParse(value, out var parsed) ? (long?)parsed : null)
+            .Where(value => value.HasValue)
+            .Select(value => value!.Value)
+            .ToArray();
+        var filteredLogs = visibleLogs;
         if (guildId.HasValue)
         {
-            query = query.Where(fl => fl.GuildId == guildId.Value);
+            filteredLogs = filteredLogs.Where(log => log.GuildId == guildId.Value);
+        }
+        if (selectedGuildIds.Length > 0)
+        {
+            filteredLogs = filteredLogs.Where(log => selectedGuildIds.Contains(log.GuildId));
         }
 
-        if (!string.IsNullOrWhiteSpace(guildIds))
-        {
-            var selectedGuildIds = guildIds.Split(',')
-                .Select(value => long.TryParse(value.Trim(), out var parsed) ? (long?)parsed : null)
-                .Where(value => value.HasValue)
-                .Select(value => value!.Value)
-                .ToList();
-            if (selectedGuildIds.Count > 0)
-            {
-                query = query.Where(fl => selectedGuildIds.Contains(fl.GuildId));
-            }
-        }
+        var includeGuildHistory = (guildId is > 0 || selectedGuildIds.Any(id => id > 0)) &&
+            selectedCharacterNames.Count == 0 && selectedPlaystyles.Count == 0;
+        var query = requiresFullPlayerHistory
+            ? filteredLogs.Where(fl => (includeGuildHistory && fl.GuildId > 0) || participatedLogIds.Contains(fl.FightLogId))
+            : filteredLogs.Where(fl => (includeGuildHistory && fl.GuildId > 0) || playerLogQuery.Any(p => p.FightLogId == fl.FightLogId));
 
         if (!string.IsNullOrEmpty(fightTypes))
         {
@@ -679,7 +699,7 @@ public static class LogsEndpoints
                 .Select(log => log.FightLogId)
                 .ToList();
             var pageOrder = pageIds.Select((id, index) => (id, index)).ToDictionary(item => item.id, item => item.index);
-            logs = (await context.FightLog.Where(fl => pageIds.Contains(fl.FightLogId)).ToListAsync())
+            logs = (await visibleLogs.Where(fl => pageIds.Contains(fl.FightLogId)).ToListAsync())
                 .OrderBy(fl => pageOrder[fl.FightLogId])
                 .ToList();
         }
@@ -887,7 +907,9 @@ public static class LogsEndpoints
 
     private static async Task<IResult> GetMyCharacters(
         ClaimsPrincipal user,
-        IDbContextFactory<DatabaseContext> dbContextFactory)
+        IUserGuildsService guilds,
+        IDbContextFactory<DatabaseContext> dbContextFactory,
+        CancellationToken ct)
     {
         var discordIdStr = user.FindFirst("discord_id")?.Value;
         if (!long.TryParse(discordIdStr, out var discordId))
@@ -902,8 +924,11 @@ public static class LogsEndpoints
             .Select(a => a.GuildWarsAccountName)
             .ToListAsync();
 
+        var memberGuildIds = await FightLogAccess.GetMemberGuildIdsAsync(user, guilds, ct);
+        var visibleLogs = context.FightLog.WhereGuildIsVisible(memberGuildIds);
         var chars = await context.PlayerFightLog
-            .Where(pfl => gw2Names.Contains(pfl.GuildWarsAccountName) && pfl.CharacterName != string.Empty)
+            .Where(pfl => gw2Names.Contains(pfl.GuildWarsAccountName) && pfl.CharacterName != string.Empty &&
+                visibleLogs.Any(log => log.FightLogId == pfl.FightLogId))
             .Select(pfl => pfl.CharacterName)
             .Distinct()
             .OrderBy(c => c)
@@ -914,7 +939,9 @@ public static class LogsEndpoints
 
     private static async Task<IResult> GetMyGuilds(
         ClaimsPrincipal user,
-        IDbContextFactory<DatabaseContext> dbContextFactory)
+        IUserGuildsService guildMemberships,
+        IDbContextFactory<DatabaseContext> dbContextFactory,
+        CancellationToken ct)
     {
         var discordIdStr = user.FindFirst("discord_id")?.Value;
         if (!long.TryParse(discordIdStr, out var discordId))
@@ -930,40 +957,33 @@ public static class LogsEndpoints
         var fightLogIds = context.PlayerFightLog
             .Where(log => accountNames.Contains(log.GuildWarsAccountName))
             .Select(log => log.FightLogId);
-        var guildIds = await context.FightLog
-            .Where(log => fightLogIds.Contains(log.FightLogId))
-            .Select(log => log.GuildId)
-            .Distinct()
-            .ToListAsync();
-        var guildNames = await context.Guild
-            .Where(guild => guildIds.Contains(guild.GuildId))
-            .ToDictionaryAsync(guild => guild.GuildId, guild => guild.GuildName);
-        var guilds = guildIds
-            .Select(guildId => new
-            {
-                guildId = guildId.ToString(),
-                guildName = guildId == -1
-                    ? "Global"
-                    : guildNames.GetValueOrDefault(guildId) ?? guildId.ToString(),
-            })
-            .OrderBy(guild => guild.guildId == "-1" ? 0 : 1)
-            .ThenBy(guild => guild.guildName)
-            .ToList();
+        var guilds = await FightLogAccess.ListMemberGuildsAsync(context, user, guildMemberships, ct);
+        var unscopedGuildIds = await context.FightLog
+            .Where(log => (log.GuildId == -1 || log.GuildId == 0) && fightLogIds.Contains(log.FightLogId))
+            .Select(log => log.GuildId).Distinct().ToListAsync(ct);
+        if (unscopedGuildIds.Contains(-1))
+        {
+            guilds.Insert(0, new FightLogAccess.GuildOption("-1", "Global"));
+        }
+        if (unscopedGuildIds.Contains(0))
+        {
+            guilds.Add(new FightLogAccess.GuildOption("0", "No guild"));
+        }
 
         return Results.Ok(guilds);
     }
 
     private static async Task<IResult> GetLog(
         long id,
-        IDbContextFactory<DatabaseContext> dbContextFactory)
+        ClaimsPrincipal user,
+        IUserGuildsService guilds,
+        IDbContextFactory<DatabaseContext> dbContextFactory,
+        CancellationToken ct)
     {
         await using var context = await dbContextFactory.CreateDbContextAsync();
-        return await GetLogCoreAsync(id, context);
-    }
-
-    internal static async Task<IResult> GetLogCoreAsync(long id, DatabaseContext context)
-    {
-        var log = await context.FightLog.FirstOrDefaultAsync(fl => fl.FightLogId == id);
+        var memberGuildIds = await FightLogAccess.GetMemberGuildIdsAsync(user, guilds, ct);
+        var log = await context.FightLog.WhereGuildIsVisible(memberGuildIds)
+            .FirstOrDefaultAsync(fl => fl.FightLogId == id, ct);
         if (log is null)
         {
             return Results.NotFound();

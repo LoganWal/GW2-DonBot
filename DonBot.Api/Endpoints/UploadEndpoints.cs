@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Text;
 using DonBot.Api.Services;
@@ -6,6 +7,7 @@ using DonBot.Core.Models;
 using DonBot.Core.Models.Entities;
 using DonBot.Core.Services.GuildWars2;
 using DonBot.Models.Apis.GuildWars2Api;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using tusdotnet;
@@ -27,6 +29,7 @@ public static class UploadEndpoints
 
     private const string Gw2ApiKeyHeader = "X-GW2-API-Key";
     private const int MaxAggregateRequestBytes = 16_384;
+    private const int MaxUrlsPerUpload = 50;
     private const string TusUploadIdentityItemKey = "donbot:tus-upload-identity";
     private const string TusDiscordDeliveryItemKey = "donbot:tus-discord-delivery";
 
@@ -41,19 +44,25 @@ public static class UploadEndpoints
         group.MapPost("/gw2/guilds", ListGw2UploadGuilds).AllowAnonymous();
         group.MapPost("/gw2/url", SubmitGw2Url).AllowAnonymous();
         group.MapPost("/gw2/aggregate", SubmitGw2Aggregate).AllowAnonymous();
-        group.MapTus("/tus", _ => BuildTusConfigurationAsync(app)).AllowAnonymous();
+        group.MapTus("/tus", BuildTusConfigurationAsync).AllowAnonymous();
     }
 
-    private static Task<DefaultTusConfiguration> BuildTusConfigurationAsync(WebApplication app)
+    private static Task<DefaultTusConfiguration> BuildTusConfigurationAsync(HttpContext context)
     {
-        var storagePath = app.Configuration["Upload:StoragePath"] ?? "/tmp/donbot/uploads";
-        var maxUploadBytes = app.Configuration.GetValue<long>("Upload:MaxRequestBytes", 1_073_741_824);
+        var configuration = context.RequestServices.GetRequiredService<IConfiguration>();
+        var storagePath = configuration["Upload:StoragePath"] ?? "/tmp/donbot/uploads";
+        var maxUploadBytes = configuration.GetValue<long>("Upload:MaxRequestBytes", 1_073_741_824);
+        if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodySize)
+        {
+            bodySize.MaxRequestBodySize = maxUploadBytes;
+        }
         var tusTempPath = Path.Combine(storagePath, "tus-temp");
         Directory.CreateDirectory(tusTempPath);
 
         return Task.FromResult(new DefaultTusConfiguration
         {
             Store = new TusDiskStore(tusTempPath),
+            AllowedExtensions = TusExtensions.All.Except(TusExtensions.Concatenation),
             MaxAllowedUploadSizeInBytesLong = maxUploadBytes,
             Events = new Events
             {
@@ -468,8 +477,7 @@ public static class UploadEndpoints
         await using var context = await dbContextFactory.CreateDbContextAsync(ct);
         var linkedAccount = await context.GuildWarsAccount
             .AsNoTracking()
-            .Where(account => account.GuildWarsAccountId == accountData.Id ||
-                              account.GuildWarsAccountName == accountName)
+            .Where(account => account.GuildWarsAccountId == accountData.Id)
             .Select(account => new { account.DiscordId })
             .FirstOrDefaultAsync(ct);
         return linkedAccount is null
@@ -482,13 +490,18 @@ public static class UploadEndpoints
         IHttpClientFactory httpClientFactory,
         CancellationToken ct)
     {
+        if (!AuthenticationHeaderValue.TryParse($"Bearer {apiKey}", out var authorization))
+        {
+            return Gw2AccountResult.Failed(HttpStatusCode.BadRequest, "Invalid GW2 API key.");
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.guildwars2.com/v2/account");
+        request.Headers.Authorization = authorization;
         HttpResponseMessage response;
         try
         {
-            var client = httpClientFactory.CreateClient();
-            response = await client.GetAsync(
-                $"https://api.guildwars2.com/v2/account/?access_token={Uri.EscapeDataString(apiKey)}",
-                ct);
+            using var client = httpClientFactory.CreateClient("gw2-api");
+            response = await client.SendAsync(request, ct);
         }
         catch (HttpRequestException)
         {
@@ -499,20 +512,23 @@ public static class UploadEndpoints
             return Gw2AccountResult.Failed(HttpStatusCode.BadGateway, "GW2 API request timed out.");
         }
 
-        if (!response.IsSuccessStatusCode)
+        using (response)
         {
-            return Gw2AccountResult.Failed(HttpStatusCode.BadRequest, "Invalid GW2 API key.");
-        }
+            if (!response.IsSuccessStatusCode)
+            {
+                return Gw2AccountResult.Failed(HttpStatusCode.BadRequest, "Invalid GW2 API key.");
+            }
 
-        var json = await response.Content.ReadAsStringAsync(ct);
-        try
-        {
-            return Gw2AccountResult.Success(
-                JsonConvert.DeserializeObject<GuildWars2AccountDataModel>(json) ?? new GuildWars2AccountDataModel());
-        }
-        catch (JsonException)
-        {
-            return Gw2AccountResult.Failed(HttpStatusCode.BadGateway, "GW2 API returned invalid account data.");
+            var json = await response.Content.ReadAsStringAsync(ct);
+            try
+            {
+                return Gw2AccountResult.Success(
+                    JsonConvert.DeserializeObject<GuildWars2AccountDataModel>(json) ?? new GuildWars2AccountDataModel());
+            }
+            catch (JsonException)
+            {
+                return Gw2AccountResult.Failed(HttpStatusCode.BadGateway, "GW2 API returned invalid account data.");
+            }
         }
     }
 
@@ -1265,12 +1281,13 @@ public static class UploadEndpoints
         }
 
         var urls = request.Urls ?? [];
-        if (urls.Length == 0)
+        if (urls.Length is 0 or > MaxUrlsPerUpload)
         {
-            return Results.BadRequest("No URLs provided.");
+            return Results.BadRequest($"Provide between 1 and {MaxUrlsPerUpload} URLs.");
         }
 
         var validUrls = urls
+            .Where(u => !string.IsNullOrWhiteSpace(u))
             .Select(u => u.Trim())
             .Select(u => ReportUrlHelper.TryParseReportUrl(u, out var parsed) ? parsed : null)
             .OfType<ParsedReportUrl>()
@@ -1510,7 +1527,7 @@ public static class UploadEndpoints
             return;
         }
 
-        if (ctx.Intent == IntentType.CreateFile || ctx.Intent == IntentType.ConcatenateFiles)
+        if (ctx.Intent == IntentType.CreateFile)
         {
             return;
         }

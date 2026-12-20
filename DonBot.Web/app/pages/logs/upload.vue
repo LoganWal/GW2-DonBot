@@ -268,6 +268,10 @@ const visibleStages = (sourceType: 'file' | 'url') =>
 const submitUrls = async () => {
   const lines = urlInput.value.split('\n').map(l => l.trim()).filter(Boolean)
   if (lines.length === 0) return
+  if (lines.length > 50) {
+    toast.add({ severity: 'error', summary: 'Too many URLs', detail: 'Submit up to 50 URLs at a time.', life: 5000 })
+    return
+  }
   submittingUrls.value = true
   try {
     const created = await api('/api/upload/urls', {

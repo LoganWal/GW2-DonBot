@@ -410,7 +410,11 @@ public class LogUploadPipelineServiceTests
             var sourceDirectory = Path.Combine(storagePath, uploadId.ToString());
             var sourcePath = Path.Combine(sourceDirectory, "fight.zevtc");
             Directory.CreateDirectory(sourceDirectory);
-            await File.WriteAllBytesAsync(sourcePath, [1, 2, 3]);
+            using (var archive = ZipFile.Open(sourcePath, ZipArchiveMode.Create))
+            {
+                await using var log = archive.CreateEntry("fight.evtc").Open();
+                await log.WriteAsync("EVTC test log"u8.ToArray());
+            }
 
             var services = new ServiceCollection();
             services.AddSingleton<IDataModelGenerationService>(new CancelingDataModelGenerationService(cts));

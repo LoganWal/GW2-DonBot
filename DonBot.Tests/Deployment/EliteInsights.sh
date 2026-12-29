@@ -5,9 +5,9 @@ image=${1:?Expected a locally available DonBot API image}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 curl -fsSL --retry 3 --max-time 120 \
-    https://github.com/baaron4/GW2-Elite-Insights-Parser/releases/download/v3.34.0.0/GW2EICLI.zip \
+    https://github.com/baaron4/GW2-Elite-Insights-Parser/releases/download/v3.34.1.0/GW2EICLI.zip \
     -o "$work/cli.zip"
-echo "14a54d5630c5f8f6714c9097276afba88ab84cca6cbc461e5764f5204342110c  $work/cli.zip" | sha256sum --check
+echo "c906a09a157160b82ed9eb0ab9f314ce8a8fe8fa63adcc84604ef7db30c62b71  $work/cli.zip" | sha256sum --check
 unzip -q "$work/cli.zip" -d "$work/cli"
 
 run=(docker run --rm --pull=never --network=none
@@ -15,7 +15,7 @@ run=(docker run --rm --pull=never --network=none
 dll=/opt/ei/GuildWars2EliteInsights-CLI.dll
 # The CLI prints its version before settings migration, so also require a successful exit.
 "${run[@]}" --entrypoint dotnet "$image" "$dll" -h > "$work/help"
-grep -Fw '3.34.0.0' "$work/help"
+grep -Fw '3.34.1.0' "$work/help"
 
 sample=${2:-$(find DonBot.Tests/Fixtures -type f \( -iname '*.zevtc' -o -iname '*.evtc' \) -print -quit)}
 if [[ -z "$sample" ]]; then

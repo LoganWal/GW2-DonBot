@@ -121,7 +121,14 @@ Browser file uploads use resumable 50 MiB requests. When using Cloudflare or ano
 - Docker and Docker Compose for container deployment
 - Elite Insights CLI targeting .NET 10 for `.zevtc` file uploads
 
-If you use file uploads, upgrade Elite Insights **before updating the API container**. The image includes only .NET 10. Extract the full `GW2EICLI.zip` from [Elite Insights v3.34.0.0](https://github.com/baaron4/GW2-Elite-Insights-Parser/releases/tag/v3.34.0.0) into a directory accessible inside the container and set `EliteInsights__DllPath` to the container path of `GuildWars2EliteInsights-CLI.dll`.
+### Elite Insights for file uploads
+
+The API image includes .NET 10 and expects an external Elite Insights CLI for `.zevtc` uploads. Updating the image leaves the server's CLI unchanged. Skip this setup if you only process log links.
+
+1. Download [GW2EICLI.zip from Elite Insights v3.34.1.0](https://github.com/baaron4/GW2-Elite-Insights-Parser/releases/download/v3.34.1.0/GW2EICLI.zip) and extract the full archive into a fresh directory on the server.
+2. Mount that directory read-only in `donbot-api`. For example, if you extracted it to `./ei` beside `docker-compose.yml`, add `- ./ei:/opt/ei:ro` under the service's existing `volumes` list.
+3. Set `EliteInsights__DllPath=/opt/ei/GuildWars2EliteInsights-CLI.dll` in `.env`, adjusting the container path if you use a different mount.
+4. Run `docker compose up -d --force-recreate donbot-api`. Verify that `docker compose exec donbot-api dotnet /opt/ei/GuildWars2EliteInsights-CLI.dll -h` reports `3.34.1.0`.
 
 ### Configuration
 

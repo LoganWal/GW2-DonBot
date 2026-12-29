@@ -15,8 +15,12 @@ RUN apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends libgssapi-krb5-2 \
     && rm -rf /var/lib/apt/lists/*
-# Elite Insights upgrades its user settings on first launch, before the API can create these paths.
-RUN set -eu; umask 077; mkdir -p "$HOME/.config" "$HOME/.local/share"
 WORKDIR /app
 COPY --from=build /app/publish .
+# Elite Insights needs both settings directories before its first launch as app.
+ENV HOME=/home/app
+RUN install -d -m 0700 -o app -g app \
+    "$HOME" "$HOME/.config" "$HOME/.local" "$HOME/.local/share" \
+    /app/Logs /tmp/donbot
+USER $APP_UID
 ENTRYPOINT ["dotnet", "DonBot.Api.dll"]

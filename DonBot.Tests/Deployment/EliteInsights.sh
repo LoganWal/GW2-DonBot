@@ -13,9 +13,22 @@ unzip -q "$work/cli.zip" -d "$work/cli"
 run=(docker run --rm --pull=never --network=none
     --mount "type=bind,source=$work/cli,target=/opt/ei,readonly")
 dll=/opt/ei/GuildWars2EliteInsights-CLI.dll
-# The CLI prints its version before settings migration, so also require a successful exit.
-"${run[@]}" --entrypoint dotnet "$image" "$dll" -h > "$work/help"
-grep -Fw '3.34.1.0' "$work/help"
+"${run[@]}" --entrypoint /bin/sh "$image" -ec '
+    test "$(id -u)" = 1654
+    test "$HOME" = /home/app
+    for dir in "$HOME/.config" "$HOME/.local/share" /app/Logs /tmp/donbot; do
+        test -d "$dir" && test -w "$dir" && test -x "$dir" || {
+            echo "Missing or inaccessible directory: $dir" >&2
+            exit 1
+        }
+    done
+'
+
+# Each invocation needs a fresh home. EI can print its version before crashing.
+for flag in -h -v; do
+    "${run[@]}" --entrypoint dotnet "$image" "$dll" "$flag" > "$work/output"
+    grep -Ew 'v?3\.34\.1\.0' "$work/output"
+done
 
 sample=${2:-$(find DonBot.Tests/Fixtures -type f \( -iname '*.zevtc' -o -iname '*.evtc' \) -print -quit)}
 if [[ -z "$sample" ]]; then

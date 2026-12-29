@@ -15,7 +15,7 @@
   "dependencies": {
     "@primevue/nuxt-module": "^4.5.5",
     "@primevue/themes": "^4.5.4",
-    "chart.js": "^4.6.2",
+    "chart.js": "^4.6.4",
     "nuxt": "^4.7.1",
     "primeicons": "^7.0.0",
     "primevue": "^4.5.5",

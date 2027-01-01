@@ -26,8 +26,8 @@
       "tar": "8.2.3"
     },
     "esbuild": "0.28.2",
-    "glob": "^14.0.7",
-    "minimatch": "^11.0.10"
+    "glob": "^15.0.21",
+    "minimatch": "^11.0.33"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
